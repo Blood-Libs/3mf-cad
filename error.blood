@@ -1,0 +1,161 @@
+/// Structured error types, XML/OPC constants, and defensive anti-zip-bomb limits
+/// for `threemf_cad`.
+namespace threemf_cad
+
+/// Default maximum input `.3mf` archive byte length (128 MiB).
+pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 134_217_728u64
+
+/// Default maximum ZIP central-directory entries accepted in a `.3mf` package.
+pub const DEFAULT_MAX_ENTRIES: u64 = 4_096u64
+
+/// Default maximum uncompressed byte budget (both per entry and aggregate across decoded XML parts).
+pub const DEFAULT_MAX_UNCOMPRESSED_BYTES: u64 = 134_217_728u64
+
+/// Default maximum XML element nesting depth.
+pub const DEFAULT_MAX_XML_DEPTH: u32 = 64u32
+
+/// Default maximum `<metadata>` entries per model/object/item.
+pub const DEFAULT_MAX_METADATA: u64 = 4_096u64
+
+/// Default maximum base material entries per model.
+pub const DEFAULT_MAX_MATERIALS: u64 = 65_536u64
+
+/// Default maximum `<object>` resources per model.
+pub const DEFAULT_MAX_OBJECTS: u64 = 65_536u64
+
+/// Default maximum total `<vertex>` elements per model.
+pub const DEFAULT_MAX_VERTICES: u64 = 10_000_000u64
+
+/// Default maximum total `<triangle>` elements per model.
+pub const DEFAULT_MAX_TRIANGLES: u64 = 20_000_000u64
+
+/// Default maximum total `<component>` references per model.
+pub const DEFAULT_MAX_COMPONENTS: u64 = 262_144u64
+
+/// Default maximum component nesting depth (guards against deep DAG chains and cycles).
+pub const DEFAULT_MAX_COMPONENT_DEPTH: u32 = 64u32
+
+/// Default maximum `<build><item>` entries per model.
+pub const DEFAULT_MAX_BUILD_ITEMS: u64 = 262_144u64
+
+/// Default maximum `.model` parts decoded per `.3mf` package.
+pub const DEFAULT_MAX_MODELS: u64 = 256u64
+
+/// Standard 3MF Core Specification XML namespace (v1.2.3).
+pub const NS_CORE: str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+
+/// Standard 3MF Materials & Properties Extension XML namespace.
+pub const NS_MATERIAL: str = "http://schemas.microsoft.com/3dmanufacturing/material/2015/02"
+
+/// Standard 3MF Production Extension XML namespace.
+pub const NS_PRODUCTION: str = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
+
+/// OPC Relationship type for the primary 3D model part.
+pub const REL_TYPE_3DMODEL: str = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"
+
+/// OPC Content-Type for 3D model XML parts.
+pub const CONTENT_TYPE_3DMODEL: str = "application/vnd.ms-package.3dmanufacturing-3dmodel+xml"
+
+/// OPC Content-Type for relationship XML parts.
+pub const CONTENT_TYPE_RELS: str = "application/vnd.openxmlformats-package.relationships+xml"
+
+/// Defensive parsing, decompression, and validation limits guarding against zip bombs,
+/// oversized meshes, deeply nested XML, and cyclic component graphs.
+@derive(Copy, Eq, Show)
+pub struct ThreeMfLimits {
+    pub max_archive_bytes: u64 = DEFAULT_MAX_ARCHIVE_BYTES
+    pub max_entries: u64 = DEFAULT_MAX_ENTRIES
+    pub max_uncompressed_bytes: u64 = DEFAULT_MAX_UNCOMPRESSED_BYTES
+    pub max_xml_depth: u32 = DEFAULT_MAX_XML_DEPTH
+    pub max_metadata: u64 = DEFAULT_MAX_METADATA
+    pub max_materials: u64 = DEFAULT_MAX_MATERIALS
+    pub max_objects: u64 = DEFAULT_MAX_OBJECTS
+    pub max_vertices: u64 = DEFAULT_MAX_VERTICES
+    pub max_triangles: u64 = DEFAULT_MAX_TRIANGLES
+    pub max_components: u64 = DEFAULT_MAX_COMPONENTS
+    pub max_component_depth: u32 = DEFAULT_MAX_COMPONENT_DEPTH
+    pub max_build_items: u64 = DEFAULT_MAX_BUILD_ITEMS
+    pub max_models: u64 = DEFAULT_MAX_MODELS
+}
+
+/// Returns the default defensive limits for untrusted `.3mf` inputs.
+pub fn ThreeMfLimits.default() -> ThreeMfLimits {
+    ThreeMfLimits {}
+}
+
+/// Structured error returned by all OPC/ZIP, XML, validation, geometry, and writer operations.
+@derive(Copy, Eq, Show)
+pub enum ThreeMfError {
+    /// Archive exceeded `limits.max_archive_bytes`.
+    ArchiveTooLarge { size: u64, limit: u64 }
+    /// Input ZIP container ended unexpectedly or lacked a valid End of Central Directory record.
+    ZipTruncated
+    /// ZIP structural headers, offsets, ZIP64 fields, or entry names were malformed.
+    ZipMalformed
+    /// ZIP entry uses an unsupported compression method (only 0=Stored and 8=Deflate are supported).
+    ZipUnsupportedMethod { method: u16 }
+    /// ZIP archive uses encryption flags, split disks, or unsupported general-purpose bit flags.
+    ZipUnsupportedFeature { flags: u16 }
+    /// ZIP central directory contained more entries than `limits.max_entries`.
+    ZipTooManyEntries { count: u64, limit: u64 }
+    /// ZIP entry or aggregate uncompressed byte count exceeded `limits.max_uncompressed_bytes`.
+    ZipUncompressedTooLarge { size: u64, limit: u64 }
+    /// Two ZIP entry payload ranges overlapped or extended past the central directory.
+    ZipOverlap
+    /// Duplicate ZIP entry path encountered.
+    ZipDuplicateEntry
+    /// RFC 1951 DEFLATE decompression failed (corrupt or truncated stream).
+    ZipInflateFailed
+    /// Decoded entry byte length did not match declared uncompressed size.
+    ZipSizeMismatch { expected: u64, actual: u64 }
+    /// Decoded entry CRC-32 did not match declared checksum.
+    ZipCrcMismatch { expected: u32, actual: u32 }
+    /// `.3mf` package did not contain a 3D model part.
+    MissingModel
+    /// Referenced OPC part path was not found in the archive.
+    MissingPart
+    /// Model or OPC XML payload was not valid UTF-8.
+    InvalidUtf8
+    /// XML syntax error (unclosed tag, malformed attribute, invalid entity, mismatched close tag).
+    XmlMalformed { at: u64 }
+    /// XML element nesting exceeded `limits.max_xml_depth`.
+    XmlDepthExceeded { limit: u32 }
+    /// Expected `<model>` root element was missing.
+    MissingModelRoot
+    /// Required XML attribute was absent on an element.
+    MissingAttribute { at: u64 }
+    /// Attribute float coordinate or matrix component failed IEEE-754 parsing.
+    InvalidFloat { at: u64 }
+    /// Attribute unsigned integer (`id`, `v1`, `v2`, `v3`, `objectid`, `pid`, `pindex`) was invalid.
+    InvalidInt { at: u64 }
+    /// `transform` attribute did not contain exactly 12 finite whitespace-separated numbers.
+    InvalidTransform { at: u64 }
+    /// `displaycolor` attribute was not a valid `#RRGGBB` or `#RRGGBBAA` sRGB hex color.
+    InvalidColor { at: u64 }
+    /// `unit` attribute was not one of `micron|millimeter|centimeter|inch|foot|meter`.
+    InvalidUnit { at: u64 }
+    /// `<object type="...">` was not one of `model|solidsupport|support|surface|other`.
+    InvalidObjectType { at: u64 }
+    /// A model count (vertices, triangles, objects, components, metadata, build items, models) hit its limit.
+    LimitExceeded { limit: u64 }
+    /// Two resources (`<basematerials>` or `<object>`) shared the same positive resource ID, or ID was 0.
+    InvalidResourceId { id: u32 }
+    /// A component or build item referenced a non-existent local object ID.
+    MissingObject { id: u32 }
+    /// An object or triangle referenced a non-existent base materials group ID.
+    MissingMaterial { pid: u32 }
+    /// A property index (`pindex`, `p1`, `p2`, `p3`) exceeded the referenced material group length.
+    MaterialIndexOutOfBounds { pid: u32, index: u32, len: u64 }
+    /// A triangle vertex index (`v1`, `v2`, or `v3`) was `>= vertices.len()`.
+    VertexIndexOutOfBounds { object_id: u32, triangle_index: u64, vertex_index: u32, vertex_count: u64 }
+    /// A triangle had two identical vertex indices (`v1 == v2`, `v2 == v3`, or `v1 == v3`).
+    DegenerateTriangle { object_id: u32, triangle_index: u64 }
+    /// `<components>` graph contained a cycle.
+    ComponentCycle { object_id: u32 }
+    /// `<components>` nesting exceeded `limits.max_component_depth`.
+    ComponentDepthExceeded { object_id: u32, limit: u32 }
+    /// A vertex coordinate or transform matrix entry was `NaN` or infinite.
+    NonFiniteValue { object_id: u32 }
+    /// An `<object>` contained both `<mesh>` and `<components>`.
+    InvalidObjectContent { object_id: u32 }
+}

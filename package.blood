@@ -1,0 +1,22 @@
+/// `threemf_cad`: pure-Blood codec for the **3MF (3D Manufacturing Format)**
+/// Core Specification v1.2.3 plus Materials & Properties and Production extensions
+/// over `[u8]`.
+///
+/// Implements zero-copy OPC/ZIP container inspection (`OpcZipView`, `OpcEntryIter`,
+/// Stored + RFC 1951 Deflate + ZIP64 + CRC-32 + anti-zip-bomb limits), `[Content_Types].xml`
+/// and `_rels/.rels` relationship resolution, a specialized DOM-less streaming XML parser
+/// over `[u8]` with SIMD/SWAR float and integer decoding, full 3D model representation
+/// (`Unit`, `MetadataEntry`, `BaseMaterialsGroup`, `ColorRgba`, `Object`, `Mesh`, `Vertex`,
+/// `Triangle`, `Component`, `Transform3D`, `BuildItem`), structural & cycle validation
+/// (`validate_model`), 3D geometry analytics (world-space `Aabb3D`, signed volume, surface
+/// area), zero-allocation streaming summary scanning (`@budget(max_heap_allocs: 0)`), and
+/// a deterministic canonical `ThreeMfWriter` interoperable with upstream `threemf 0.8.2`.
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies — compatible
+/// with native LLVM targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "threemf_cad"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

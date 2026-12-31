@@ -1,0 +1,558 @@
+/// Structural validation (resource ID uniqueness, triangle index bounds & non-degeneracy,
+/// material reference bounds, component cycle & depth detection) and 3D geometry analytics
+/// (world-space AABB, signed volume, and surface area with affine transform composition).
+namespace threemf_cad
+
+/// Validates a [[Model]] against 3MF Core Specification v1.2.3 invariants and `limits`:
+/// - All resource IDs (`<basematerials>` and `<object>`) are non-zero and globally unique.
+/// - Every `<object>` contains either `<mesh>` or `<components>` (never both).
+/// - Every vertex coordinate and transform matrix entry is finite.
+/// - Every triangle satisfies `v1, v2, v3 < vertices.len()` and `v1 != v2 && v2 != v3 && v1 != v3`.
+/// - Every referenced `pid` / `pindex` / `p1` / `p2` / `p3` points to a valid `<basematerials>` group
+///   and valid material index within that group.
+/// - Every local `<component objectid="...">` and `<build><item objectid="...">` resolves to a known
+///   `<object>` ID, with no cycles and nesting depth `<= limits.max_component_depth`.
+pub fn validate_model(model: Model, limits: ThreeMfLimits) fails { ThreeMfError } {
+    if model.objects.len() > limits.max_objects {
+        fail .LimitExceeded { limit: limits.max_objects }
+    }
+    if model.build_items.len() > limits.max_build_items {
+        fail .LimitExceeded { limit: limits.max_build_items }
+    }
+
+    // Use deterministic BTreeMaps (O(log N) worst-case, HashDoS-immune, caps: [])
+    let used_ids: std.BTreeSet<u32> = std.BTreeSet.new<u32>()
+    let mat_lens: std.BTreeMap<u32, u64> = std.BTreeMap.new<u32, u64>()
+    let obj_index: std.BTreeMap<u32, u64> = std.BTreeMap.new<u32, u64>()
+
+    let m_idx: u64 = 0u64
+    let n_groups: u64 = model.base_materials.len()
+    while m_idx < n_groups {
+        let gid: u32 = model.base_materials[m_idx].id
+        if gid == 0u32 || used_ids.contains(gid) {
+            fail .InvalidResourceId { id: gid }
+        }
+        let _ = used_ids.insert(gid)
+        mat_lens.insert(gid, model.base_materials[m_idx].materials.len())
+        m_idx += 1u64
+    }
+
+    let o_idx: u64 = 0u64
+    let n_objs: u64 = model.objects.len()
+    while o_idx < n_objs {
+        let oid: u32 = model.objects[o_idx].id
+        if oid == 0u32 || used_ids.contains(oid) {
+            fail .InvalidResourceId { id: oid }
+        }
+        let _ = used_ids.insert(oid)
+        obj_index.insert(oid, o_idx)
+        o_idx += 1u64
+    }
+
+    // Per-object checks
+    let total_verts: u64 = 0u64
+    let total_tris: u64 = 0u64
+    let total_comps: u64 = 0u64
+
+    o_idx = 0u64
+    while o_idx < n_objs {
+        let oid: u32 = model.objects[o_idx].id
+        let has_mesh: bool = model.objects[o_idx].mesh.is_some()
+        let has_comps: bool = !model.objects[o_idx].components.is_empty()
+        if has_mesh && has_comps {
+            fail .InvalidObjectContent { object_id: oid }
+        }
+
+        // Validate object-level pid/pindex if present
+        match model.objects[o_idx].pid {
+            .Some(pid) => {
+                let .Some(glen) = mat_lens.get_cloned(pid) else {
+                    fail .MissingMaterial { pid }
+                }
+                match model.objects[o_idx].pindex {
+                    .Some(pidx) => {
+                        if pidx.to_u64() >= glen {
+                            fail .MaterialIndexOutOfBounds { pid, index: pidx, len: glen }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+
+        // Validate mesh vertices & triangles
+        match model.objects[o_idx].mesh {
+            .Some(ref_mesh) => {
+                let vcount: u64 = ref_mesh.vertices.len()
+                let tcount: u64 = ref_mesh.triangles.len()
+                total_verts += vcount
+                total_tris += tcount
+                if total_verts > limits.max_vertices {
+                    fail .LimitExceeded { limit: limits.max_vertices }
+                }
+                if total_tris > limits.max_triangles {
+                    fail .LimitExceeded { limit: limits.max_triangles }
+                }
+
+                let vi: u64 = 0u64
+                while vi < vcount {
+                    if !ref_mesh.vertices[vi].is_finite() {
+                        fail .NonFiniteValue { object_id: oid }
+                    }
+                    vi += 1u64
+                }
+
+                let ti: u64 = 0u64
+                while ti < tcount {
+                    let tr: Triangle = ref_mesh.triangles[ti]
+                    if tr.v1.to_u64() >= vcount {
+                        fail .VertexIndexOutOfBounds {
+                            object_id: oid,
+                            triangle_index: ti,
+                            vertex_index: tr.v1,
+                            vertex_count: vcount,
+                        }
+                    }
+                    if tr.v2.to_u64() >= vcount {
+                        fail .VertexIndexOutOfBounds {
+                            object_id: oid,
+                            triangle_index: ti,
+                            vertex_index: tr.v2,
+                            vertex_count: vcount,
+                        }
+                    }
+                    if tr.v3.to_u64() >= vcount {
+                        fail .VertexIndexOutOfBounds {
+                            object_id: oid,
+                            triangle_index: ti,
+                            vertex_index: tr.v3,
+                            vertex_count: vcount,
+                        }
+                    }
+                    if tr.v1 == tr.v2 || tr.v2 == tr.v3 || tr.v1 == tr.v3 {
+                        fail .DegenerateTriangle { object_id: oid, triangle_index: ti }
+                    }
+                    let eff_pid: Option<u32> = match tr.pid {
+                        .Some(p) => .Some(p),
+                        .None => model.objects[o_idx].pid,
+                    }
+                    match tr.pid {
+                        .Some(p) => {
+                            if !mat_lens.contains(p) {
+                                fail .MissingMaterial { pid: p }
+                            }
+                        }
+                        .None => {}
+                    }
+                    match eff_pid {
+                        .Some(p) => {
+                            let .Some(glen) = mat_lens.get_cloned(p) else {
+                                fail .MissingMaterial { pid: p }
+                            }
+                            match tr.p1 {
+                                .Some(px) => {
+                                    if px.to_u64() >= glen {
+                                        fail .MaterialIndexOutOfBounds { pid: p, index: px, len: glen }
+                                    }
+                                }
+                                .None => {}
+                            }
+                            match tr.p2 {
+                                .Some(px) => {
+                                    if px.to_u64() >= glen {
+                                        fail .MaterialIndexOutOfBounds { pid: p, index: px, len: glen }
+                                    }
+                                }
+                                .None => {}
+                            }
+                            match tr.p3 {
+                                .Some(px) => {
+                                    if px.to_u64() >= glen {
+                                        fail .MaterialIndexOutOfBounds { pid: p, index: px, len: glen }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    ti += 1u64
+                }
+            }
+            .None => {}
+        }
+
+        // Validate components (local targets + finite transforms)
+        let ci: u64 = 0u64
+        let ccount: u64 = model.objects[o_idx].components.len()
+        total_comps += ccount
+        if total_comps > limits.max_components {
+            fail .LimitExceeded { limit: limits.max_components }
+        }
+        while ci < ccount {
+            match model.objects[o_idx].components[ci].transform {
+                .Some(tr) => {
+                    if !tr.is_finite() {
+                        fail .NonFiniteValue { object_id: oid }
+                    }
+                }
+                .None => {}
+            }
+            if model.objects[o_idx].components[ci].path.is_none() {
+                let target_id: u32 = model.objects[o_idx].components[ci].object_id
+                if !obj_index.contains(target_id) {
+                    fail .MissingObject { id: target_id }
+                }
+            }
+            ci += 1u64
+        }
+
+        o_idx += 1u64
+    }
+
+    // Cycle & max depth detection across component graph (3-color DFS: 0=unvisited, 1=active, 2=done)
+    let state: Vec<u8> = Vec.filled<u8>(n_objs, 0u8)
+    let max_depth_memo: Vec<u32> = Vec.filled<u32>(n_objs, 0u32)
+    o_idx = 0u64
+    while o_idx < n_objs {
+        if state[o_idx] == 0u8 {
+            let _ = dfs_check_cycles(model, obj_index, o_idx, 0u32, limits.max_component_depth, mut state, mut max_depth_memo)?
+        }
+        o_idx += 1u64
+    }
+
+    // Validate build items
+    let bi: u64 = 0u64
+    let n_items: u64 = model.build_items.len()
+    while bi < n_items {
+        let target_id: u32 = model.build_items[bi].object_id
+        if !obj_index.contains(target_id) {
+            fail .MissingObject { id: target_id }
+        }
+        match model.build_items[bi].transform {
+            .Some(tr) => {
+                if !tr.is_finite() {
+                    fail .NonFiniteValue { object_id: target_id }
+                }
+            }
+            .None => {}
+        }
+        bi += 1u64
+    }
+}
+
+priv fn dfs_check_cycles(
+    model: Model,
+    obj_index: std.BTreeMap<u32, u64>,
+    idx: u64,
+    depth: u32,
+    max_depth: u32,
+    mut state: Vec<u8>,
+    mut max_depth_memo: Vec<u32>,
+) -> u32 fails { ThreeMfError } {
+    if depth > max_depth {
+        fail .ComponentDepthExceeded {
+            object_id: model.objects[idx].id,
+            limit: max_depth,
+        }
+    }
+    state[idx] = 1u8
+    let deepest_sub: u32 = 0u32
+    let ci: u64 = 0u64
+    let n: u64 = model.objects[idx].components.len()
+    while ci < n {
+        if model.objects[idx].components[ci].path.is_none() {
+            let tid: u32 = model.objects[idx].components[ci].object_id
+            let .Some(child_idx) = obj_index.get_cloned(tid) else {
+                fail .MissingObject { id: tid }
+            }
+            let st: u8 = state[child_idx]
+            if st == 1u8 {
+                fail .ComponentCycle { object_id: tid }
+            }
+            let sub_depth: u32 = if st == 0u8 {
+                dfs_check_cycles(
+                    model,
+                    obj_index,
+                    child_idx,
+                    depth + 1u32,
+                    max_depth,
+                    mut state,
+                    mut max_depth_memo,
+                )?
+            } else {
+                let d: u32 = max_depth_memo[child_idx]
+                if depth + 1u32 + d > max_depth {
+                    fail .ComponentDepthExceeded {
+                        object_id: tid,
+                        limit: max_depth,
+                    }
+                }
+                d
+            }
+            if sub_depth + 1u32 > deepest_sub {
+                deepest_sub = sub_depth + 1u32
+            }
+        }
+        ci += 1u64
+    }
+    state[idx] = 2u8
+    max_depth_memo[idx] = deepest_sub
+    deepest_sub
+}
+
+// ---------------------------------------------------------------------------
+// 3D Geometry Analytics (AABB, Signed Volume, Surface Area)
+// ---------------------------------------------------------------------------
+
+/// Computes the 3D axis-aligned bounding box of `mesh` after applying `transform`.
+pub fn mesh_aabb(mesh: Mesh, transform: Transform3D) -> Aabb3D {
+    let aabb: Aabb3D = Aabb3D.empty()
+    let is_id: bool = transform.is_identity()
+    let i: u64 = 0u64
+    let n: u64 = mesh.vertices.len()
+    while i < n {
+        let v: Vertex = if is_id { mesh.vertices[i] } else { transform.apply_vertex(mesh.vertices[i]) }
+        aabb.include(v)
+        i += 1u64
+    }
+    aabb
+}
+
+/// Computes the signed volume of a closed triangle mesh after applying `transform`
+/// using the divergence theorem: `sum(dot(v0, cross(v1, v2))) / 6.0`.
+pub fn mesh_signed_volume(mesh: Mesh, transform: Transform3D) -> f64 {
+    let vcount: u64 = mesh.vertices.len()
+    let tcount: u64 = mesh.triangles.len()
+    let is_id: bool = transform.is_identity()
+    let sum6: f64 = 0.0
+    let i: u64 = 0u64
+    while i < tcount {
+        let tr: Triangle = mesh.triangles[i]
+        if tr.v1.to_u64() < vcount && tr.v2.to_u64() < vcount && tr.v3.to_u64() < vcount {
+            let a: Vertex = if is_id { mesh.vertices[tr.v1.to_u64()] } else { transform.apply_vertex(mesh.vertices[tr.v1.to_u64()]) }
+            let b: Vertex = if is_id { mesh.vertices[tr.v2.to_u64()] } else { transform.apply_vertex(mesh.vertices[tr.v2.to_u64()]) }
+            let c: Vertex = if is_id { mesh.vertices[tr.v3.to_u64()] } else { transform.apply_vertex(mesh.vertices[tr.v3.to_u64()]) }
+            let cx: f64 = b.y * c.z - b.z * c.y
+            let cy: f64 = b.z * c.x - b.x * c.z
+            let cz: f64 = b.x * c.y - b.y * c.x
+            sum6 += a.x * cx + a.y * cy + a.z * cz
+        }
+        i += 1u64
+    }
+    sum6 / 6.0
+}
+
+/// Computes the total surface area of `mesh` after applying `transform`:
+/// `sum(0.5 * |cross(v1 - v0, v2 - v0)|)`.
+pub fn mesh_surface_area(mesh: Mesh, transform: Transform3D) -> f64 {
+    let vcount: u64 = mesh.vertices.len()
+    let tcount: u64 = mesh.triangles.len()
+    let is_id: bool = transform.is_identity()
+    let area2: f64 = 0.0
+    let i: u64 = 0u64
+    while i < tcount {
+        let tr: Triangle = mesh.triangles[i]
+        if tr.v1.to_u64() < vcount && tr.v2.to_u64() < vcount && tr.v3.to_u64() < vcount {
+            let a: Vertex = if is_id { mesh.vertices[tr.v1.to_u64()] } else { transform.apply_vertex(mesh.vertices[tr.v1.to_u64()]) }
+            let b: Vertex = if is_id { mesh.vertices[tr.v2.to_u64()] } else { transform.apply_vertex(mesh.vertices[tr.v2.to_u64()]) }
+            let c: Vertex = if is_id { mesh.vertices[tr.v3.to_u64()] } else { transform.apply_vertex(mesh.vertices[tr.v3.to_u64()]) }
+            let ux: f64 = b.x - a.x
+            let uy: f64 = b.y - a.y
+            let uz: f64 = b.z - a.z
+            let vx: f64 = c.x - a.x
+            let vy: f64 = c.y - a.y
+            let vz: f64 = c.z - a.z
+            let cx: f64 = uy * vz - uz * vy
+            let cy: f64 = uz * vx - ux * vz
+            let cz: f64 = ux * vy - uy * vx
+            area2 += (cx * cx + cy * cy + cz * cz).sqrt()
+        }
+        i += 1u64
+    }
+    area2 * 0.5
+}
+
+/// Computes AABB, signed volume, and surface area of `mesh` under `transform` in a single pass.
+pub fn mesh_stats(mesh: Mesh, transform: Transform3D) -> MeshStats {
+    let vcount: u64 = mesh.vertices.len()
+    let tcount: u64 = mesh.triangles.len()
+    let is_id: bool = transform.is_identity()
+
+    let aabb: Aabb3D = Aabb3D.empty()
+    let vi: u64 = 0u64
+    while vi < vcount {
+        let v: Vertex = if is_id { mesh.vertices[vi] } else { transform.apply_vertex(mesh.vertices[vi]) }
+        aabb.include(v)
+        vi += 1u64
+    }
+
+    let sum6: f64 = 0.0
+    let area2: f64 = 0.0
+    let ti: u64 = 0u64
+    while ti < tcount {
+        let tr: Triangle = mesh.triangles[ti]
+        if tr.v1.to_u64() < vcount && tr.v2.to_u64() < vcount && tr.v3.to_u64() < vcount {
+            let a: Vertex = if is_id { mesh.vertices[tr.v1.to_u64()] } else { transform.apply_vertex(mesh.vertices[tr.v1.to_u64()]) }
+            let b: Vertex = if is_id { mesh.vertices[tr.v2.to_u64()] } else { transform.apply_vertex(mesh.vertices[tr.v2.to_u64()]) }
+            let c: Vertex = if is_id { mesh.vertices[tr.v3.to_u64()] } else { transform.apply_vertex(mesh.vertices[tr.v3.to_u64()]) }
+
+            let bcx: f64 = b.y * c.z - b.z * c.y
+            let bcy: f64 = b.z * c.x - b.x * c.z
+            let bcz: f64 = b.x * c.y - b.y * c.x
+            sum6 += a.x * bcx + a.y * bcy + a.z * bcz
+
+            let ux: f64 = b.x - a.x
+            let uy: f64 = b.y - a.y
+            let uz: f64 = b.z - a.z
+            let vx: f64 = c.x - a.x
+            let vy: f64 = c.y - a.y
+            let vz: f64 = c.z - a.z
+            let cx: f64 = uy * vz - uz * vy
+            let cy: f64 = uz * vx - ux * vz
+            let cz: f64 = ux * vy - uy * vx
+            area2 += (cx * cx + cy * cy + cz * cz).sqrt()
+        }
+        ti += 1u64
+    }
+
+    MeshStats {
+        vertex_count: vcount,
+        triangle_count: tcount,
+        aabb,
+        signed_volume: sum6 / 6.0,
+        surface_area: area2 * 0.5,
+    }
+}
+
+priv fn accumulate_instance_stats(
+    model: Model,
+    obj_index: std.BTreeMap<u32, u64>,
+    object_id: u32,
+    world_xf: Transform3D,
+    depth: u32,
+    max_depth: u32,
+    mut aabb: Aabb3D,
+    mut vol: f64,
+    mut area: f64,
+) fails { ThreeMfError } {
+    if depth > max_depth {
+        fail .ComponentDepthExceeded { object_id, limit: max_depth }
+    }
+    let .Some(idx) = obj_index.get_cloned(object_id) else {
+        fail .MissingObject { id: object_id }
+    }
+    match model.objects[idx].mesh {
+        .Some(m) => {
+            let st: MeshStats = mesh_stats(m, world_xf)
+            aabb.merge(st.aabb)
+            vol += st.signed_volume
+            area += st.surface_area
+        }
+        .None => {}
+    }
+    let ci: u64 = 0u64
+    let n: u64 = model.objects[idx].components.len()
+    while ci < n {
+        if model.objects[idx].components[ci].path.is_none() {
+            let comp_xf: Transform3D = match model.objects[idx].components[ci].transform {
+                .Some(tx) => Transform3D.compose(tx, world_xf),
+                .None => world_xf,
+            }
+            accumulate_instance_stats(
+                model,
+                obj_index,
+                model.objects[idx].components[ci].object_id,
+                comp_xf,
+                depth + 1u32,
+                max_depth,
+                mut aabb,
+                mut vol,
+                mut area,
+            )?
+        }
+        ci += 1u64
+    }
+}
+
+/// Evaluates the full `<build>` assembly graph of `model` (validating cycles/references first),
+/// composing item and component `Transform3D` matrices to compute world-space AABB, total
+/// signed volume, and total surface area across all instantiated parts.
+pub fn model_build_stats(model: Model, limits: ThreeMfLimits) -> ModelSummary fails { ThreeMfError } {
+    validate_model(model, limits)?
+
+    let obj_index: std.BTreeMap<u32, u64> = std.BTreeMap.new<u32, u64>()
+    let mesh_obj_count: u64 = 0u64
+    let comp_obj_count: u64 = 0u64
+    let total_verts: u64 = 0u64
+    let total_tris: u64 = 0u64
+    let total_comps: u64 = 0u64
+
+    let oi: u64 = 0u64
+    let n_objs: u64 = model.objects.len()
+    while oi < n_objs {
+        obj_index.insert(model.objects[oi].id, oi)
+        match model.objects[oi].mesh {
+            .Some(m) => {
+                mesh_obj_count += 1u64
+                total_verts += m.vertices.len()
+                total_tris += m.triangles.len()
+            }
+            .None => {}
+        }
+        if !model.objects[oi].components.is_empty() {
+            comp_obj_count += 1u64
+            total_comps += model.objects[oi].components.len()
+        }
+        oi += 1u64
+    }
+
+    let total_mats: u64 = 0u64
+    let gi: u64 = 0u64
+    while gi < model.base_materials.len() {
+        total_mats += model.base_materials[gi].materials.len()
+        gi += 1u64
+    }
+
+    let aabb: Aabb3D = Aabb3D.empty()
+    let vol: f64 = 0.0
+    let area: f64 = 0.0
+    let bi: u64 = 0u64
+    let n_items: u64 = model.build_items.len()
+    while bi < n_items {
+        let xf: Transform3D = match model.build_items[bi].transform {
+            .Some(tx) => tx,
+            .None => Transform3D.identity(),
+        }
+        accumulate_instance_stats(
+            model,
+            obj_index,
+            model.build_items[bi].object_id,
+            xf,
+            0u32,
+            limits.max_component_depth,
+            mut aabb,
+            mut vol,
+            mut area,
+        )?
+        bi += 1u64
+    }
+
+    ModelSummary {
+        unit: model.unit,
+        metadata_count: model.metadata.len(),
+        base_material_groups: model.base_materials.len(),
+        base_materials: total_mats,
+        object_count: n_objs,
+        mesh_object_count: mesh_obj_count,
+        component_object_count: comp_obj_count,
+        total_vertices: total_verts,
+        total_triangles: total_tris,
+        total_components: total_comps,
+        build_item_count: n_items,
+        aabb,
+        total_signed_volume: vol,
+        total_surface_area: area,
+    }
+}

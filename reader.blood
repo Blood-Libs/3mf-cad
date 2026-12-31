@@ -1,0 +1,226 @@
+/// High-level `.3mf` OPC package and model readers.
+namespace threemf_cad
+
+/// Reads all `.model` parts in ZIP central-directory order (matching `threemf::read` semantics),
+/// reusing caller-provided `scratch` and `xml_buf` across calls.
+pub fn read_models_with_buffers(
+    data: [u8],
+    limits: ThreeMfLimits,
+    mut scratch: OpcScratch,
+    mut xml_buf: Vec<u8>,
+) -> Vec<Model> fails { ThreeMfError } {
+    let view: OpcZipView = OpcZipView.parse(data, limits)?
+    let models: Vec<Model> = Vec.new<Model>()
+
+    let it: OpcEntryIter = view.entries()
+    loop {
+        let .Some(entry) = it.next() else { break }
+        if is_model_entry_name(entry.name) {
+            if models.len() >= limits.max_models {
+                fail .LimitExceeded { limit: limits.max_models }
+            }
+            xml_buf.clear()
+            let _ = extract_entry_into(entry, limits, mut scratch, mut xml_buf)?
+            let m: Model = parse_model_xml(xml_buf.view_of(), limits)?
+            models.push(move m)
+        }
+    }
+    if models.is_empty() {
+        fail .MissingModel
+    }
+    models
+}
+
+/// Reads all `.model` parts in ZIP central-directory order (matching `threemf::read` semantics),
+/// reusing `scratch` and a single XML decompression buffer across parts.
+pub fn read_models_with_scratch(
+    data: [u8],
+    limits: ThreeMfLimits,
+    mut scratch: OpcScratch,
+) -> Vec<Model> fails { ThreeMfError } {
+    let xml_buf: Vec<u8> = Vec.new<u8>()
+    read_models_with_buffers(data, limits, mut scratch, mut xml_buf)?
+}
+
+/// Reads all `.model` parts from a `.3mf` archive using `limits`.
+pub fn read_models_with_limits(data: [u8], limits: ThreeMfLimits) -> Vec<Model> fails { ThreeMfError } {
+    let scratch: OpcScratch = OpcScratch.new()
+    read_models_with_scratch(data, limits, mut scratch)?
+}
+
+/// Reads all `.model` parts from a `.3mf` archive with default defensive limits.
+pub fn read_models(data: [u8]) -> Vec<Model> fails { ThreeMfError } {
+    read_models_with_limits(data, ThreeMfLimits.default())?
+}
+
+/// Reads the full OPC `.3mf` package: `[Content_Types].xml`, `_rels/.rels`, primary model target
+/// resolution, and every `.model` part (including Production Extension sub-models referenced via
+/// `p:path` or present in the archive).
+pub fn read_package_with_limits(data: [u8], limits: ThreeMfLimits) -> ThreeMfPackage fails { ThreeMfError } {
+    let view: OpcZipView = OpcZipView.parse(data, limits)?
+    let scratch: OpcScratch = OpcScratch.new()
+    let buf: Vec<u8> = Vec.new<u8>()
+
+    // Detect duplicate normalized entry paths
+    let seen_paths: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let check_it: OpcEntryIter = view.entries()
+    loop {
+        let .Some(e) = check_it.next() else { break }
+        let name_str: str = try {
+            std.text.from_utf8_slice(e.name)?
+        } catch {
+            _ => fail .InvalidUtf8,
+        }
+        let norm: str = opc_normalize_path(name_str)
+        if !seen_paths.insert(move norm) {
+            fail .ZipDuplicateEntry
+        }
+    }
+
+    // Parse optional [Content_Types].xml
+    let content_types: Vec<OpcContentType> = match view.find_entry("[Content_Types].xml") {
+        .Some(ct_entry) => {
+            buf.clear()
+            let _ = extract_entry_into(ct_entry, limits, mut scratch, mut buf)?
+            parse_content_types_xml(buf.view_of(), limits)?
+        }
+        .None => Vec.new<OpcContentType>(),
+    }
+
+    // Parse optional _rels/.rels
+    let rels: Vec<OpcRel> = match view.find_entry("_rels/.rels") {
+        .Some(rels_entry) => {
+            buf.clear()
+            let _ = extract_entry_into(rels_entry, limits, mut scratch, mut buf)?
+            parse_rels_xml(buf.view_of(), limits)?
+        }
+        .None => Vec.new<OpcRel>(),
+    }
+
+    // Determine primary model target via OPC relationship if present
+    let primary_path: str = ""
+    let ri: u64 = 0u64
+    while ri < rels.len() {
+        if rels[ri].rel_type == REL_TYPE_3DMODEL {
+            primary_path = opc_normalize_path(rels[ri].target)
+            break
+        }
+        ri += 1u64
+    }
+
+    let models: Vec<PackageModel> = Vec.new<PackageModel>()
+    let parsed_paths: std.BTreeSet<str> = std.BTreeSet.new<str>()
+
+    // Parse primary model first if resolved via _rels/.rels
+    if !primary_path.is_empty() {
+        match view.find_entry(primary_path) {
+            .Some(entry) => {
+                buf.clear()
+                let _ = extract_entry_into(entry, limits, mut scratch, mut buf)?
+                let m: Model = parse_model_xml(buf.view_of(), limits)?
+                let _ = parsed_paths.insert(primary_path.clone())
+                models.push(PackageModel {
+                    path: primary_path.clone(),
+                    model: move m,
+                })
+            }
+            .None => fail .MissingPart,
+        }
+    }
+
+    // Parse any remaining `.model` parts (including Production Extension sub-models)
+    let it: OpcEntryIter = view.entries()
+    loop {
+        let .Some(entry) = it.next() else { break }
+        if is_model_entry_name(entry.name) {
+            let raw_name: str = try {
+                std.text.from_utf8_slice(entry.name)?
+            } catch {
+                _ => fail .InvalidUtf8,
+            }
+            let norm: str = opc_normalize_path(raw_name)
+            if !parsed_paths.contains(norm) {
+                if models.len() >= limits.max_models {
+                    fail .LimitExceeded { limit: limits.max_models }
+                }
+                buf.clear()
+                let _ = extract_entry_into(entry, limits, mut scratch, mut buf)?
+                let m: Model = parse_model_xml(buf.view_of(), limits)?
+                if primary_path.is_empty() {
+                    primary_path = norm.clone()
+                }
+                let _ = parsed_paths.insert(norm.clone())
+                models.push(PackageModel {
+                    path: move norm,
+                    model: move m,
+                })
+            }
+        }
+    }
+
+    if models.is_empty() {
+        fail .MissingModel
+    }
+
+    ThreeMfPackage {
+        primary_model_path: move primary_path,
+        models: move models,
+        content_types: move content_types,
+        relationships: move rels,
+    }
+}
+
+/// Reads a complete `.3mf` OPC package with default defensive limits.
+pub fn read_package(data: [u8]) -> ThreeMfPackage fails { ThreeMfError } {
+    read_package_with_limits(data, ThreeMfLimits.default())?
+}
+
+/// Reads only the primary 3D model from a `.3mf` archive (using `_rels/.rels` when present,
+/// falling back to the first `*.model` entry).
+pub fn read_primary_model_with_limits(data: [u8], limits: ThreeMfLimits) -> Model fails { ThreeMfError } {
+    let pkg: ThreeMfPackage = read_package_with_limits(data, limits)?
+    let mut_models: Vec<PackageModel> = move pkg.models
+    let first: PackageModel = try {
+        std.Vec.remove<PackageModel>(mut mut_models, 0u64)?
+    } catch {
+        _ => fail .MissingModel,
+    }
+    first.model
+}
+
+/// Reads only the primary 3D model with default defensive limits.
+pub fn read_primary_model(data: [u8]) -> Model fails { ThreeMfError } {
+    read_primary_model_with_limits(data, ThreeMfLimits.default())?
+}
+
+/// Reads and structurally validates the primary 3D model from a `.3mf` archive.
+pub fn read_and_validate_primary_model(data: [u8], limits: ThreeMfLimits) -> Model fails { ThreeMfError } {
+    let model: Model = read_primary_model_with_limits(data, limits)?
+    validate_model(model, limits)?
+    model
+}
+
+/// Streaming zero-allocation `.3mf` summary scanner: extracts the first `.model` entry
+/// (Stored or Deflated) into caller-owned `xml_buf` using `scratch`, then scans the XML
+/// with zero heap allocations via [[scan_model_xml_summary]].
+///
+/// When `scratch` is warmed and `xml_buf` has sufficient pre-allocated capacity, this entire
+/// pipeline runs with **0 heap allocations** (`@budget(max_heap_allocs: 0)`).
+pub fn scan_3mf_summary(
+    data: [u8],
+    limits: ThreeMfLimits,
+    mut scratch: OpcScratch,
+    mut xml_buf: Vec<u8>,
+) -> ModelSummary fails { ThreeMfError } {
+    let view: OpcZipView = OpcZipView.parse(data, limits)?
+    let it: OpcEntryIter = view.entries()
+    loop {
+        let .Some(entry) = it.next() else { break }
+        if is_model_entry_name(entry.name) {
+            xml_buf.clear()
+            let _ = extract_entry_into(entry, limits, mut scratch, mut xml_buf)?
+            return scan_model_xml_summary(xml_buf.view_of(), limits)?
+        }
+    }
+    fail .MissingModel
+}

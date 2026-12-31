@@ -1,0 +1,628 @@
+/// Canonical 3MF OPC/ZIP and Model XML serializer (`ThreeMfWriter`).
+///
+/// Produces deterministic `.3mf` packages containing `[Content_Types].xml`, `_rels/.rels`,
+/// primary `/3D/3dmodel.model` (or custom path), and any additional Production sub-models,
+/// using shortest exact round-trip IEEE-754 float formatting (`std.text.push_f64_shortest_compact`).
+namespace threemf_cad
+
+/// Serialization options for [[ThreeMfWriter]] and [[write_3mf_with_options]].
+pub struct WriteOptions {
+    /// Compress ZIP entries with RFC 1951 DEFLATE (`true`) or emit Stored entries (`false`).
+    pub compress: bool = true
+    /// DEFLATE compression level `0..=9` when `compress == true`.
+    pub compression_level: u8 = 6u8
+    /// Package-internal path of the primary 3D model part (no leading `/`).
+    pub model_path: str = "3D/3dmodel.model"
+    /// Emit `<m:basematerials>`/`<m:base>` with `xmlns:m` (compatible with `threemf 0.8.2`)
+    /// instead of bare Core Spec `<basematerials>`/`<base>`.
+    pub use_material_prefix: bool = false
+    /// Insert indentation and newlines for human-readable XML.
+    pub pretty: bool = true
+}
+
+/// Returns the default [[WriteOptions]].
+pub fn WriteOptions.default() -> WriteOptions {
+    WriteOptions {}
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    let run: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == '&' || c == '<' || c == '>' || c == '"' || c == '\'' {
+            if i > run {
+                out.push_bytes(b[run..i])
+            }
+            if c == '&' { out.push_str("&amp;") }
+            else if c == '<' { out.push_str("&lt;") }
+            else if c == '>' { out.push_str("&gt;") }
+            else if c == '"' { out.push_str("&quot;") }
+            else { out.push_str("&apos;") }
+            run = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > run {
+        out.push_bytes(b[run..n])
+    }
+}
+
+priv fn push_f64_compact(mut out: std.bytes.Bytes, x: f64) {
+    let tmp: str = ""
+    let clean: f64 = if x == 0.0 { 0.0 } else { x }
+    std.text.push_f64_shortest_compact(mut tmp, clean)
+    out.push_str(tmp)
+}
+
+priv fn push_transform_attr(mut out: std.bytes.Bytes, t: Transform3D) {
+    out.push_str(" transform=\"")
+    let arr: [f64; 12] = t.to_array()
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if i > 0u64 {
+            out.push_byte(' ')
+        }
+        push_f64_compact(mut out, arr[i])
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+priv fn push_metadata_entry(mut out: std.bytes.Bytes, m: MetadataEntry, indent: str, pretty: bool) {
+    if pretty { out.push_str(indent) }
+    out.push_str("<metadata name=\"")
+    push_xml_escaped(mut out, m.name)
+    out.push_byte('"')
+    if m.preserve {
+        out.push_str(" preserve=\"1\"")
+    }
+    match m.meta_type {
+        .Some(mt) => {
+            out.push_str(" type=\"")
+            push_xml_escaped(mut out, mt)
+            out.push_byte('"')
+        }
+        .None => {}
+    }
+    if m.value.is_empty() {
+        out.push_str("/>")
+    } else {
+        out.push_byte('>')
+        push_xml_escaped(mut out, m.value)
+        out.push_str("</metadata>")
+    }
+    if pretty { out.push_byte('\n') }
+}
+
+priv fn model_uses_production(model: Model) -> bool {
+    if model.xmlns_p.is_some() || model.build_uuid.is_some() {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < model.objects.len() {
+        if model.objects[i].uuid.is_some() {
+            return true
+        }
+        let j: u64 = 0u64
+        while j < model.objects[i].components.len() {
+            if model.objects[i].components[j].path.is_some() || model.objects[i].components[j].uuid.is_some() {
+                return true
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < model.build_items.len() {
+        if model.build_items[k].uuid.is_some() {
+            return true
+        }
+        k += 1u64
+    }
+    false
+}
+
+/// Serializes `model` as canonical UTF-8 3MF `.model` XML appended onto `out`.
+pub fn write_model_xml_into(model: Model, opts: WriteOptions, mut out: std.bytes.Bytes) {
+    let pretty: bool = opts.pretty
+    let use_m: bool = opts.use_material_prefix || model.xmlns_m.is_some()
+    let use_p: bool = model_uses_production(model)
+
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    if pretty { out.push_byte('\n') }
+    out.push_str("<model unit=\"")
+    out.push_str(model.unit.to_str())
+    out.push_byte('"')
+    match model.xml_lang {
+        .Some(lang) => {
+            out.push_str(" xml:lang=\"")
+            push_xml_escaped(mut out, lang)
+            out.push_byte('"')
+        }
+        .None => {}
+    }
+    out.push_str(" xmlns=\"")
+    let ns_core: str = if model.xmlns.is_empty() { NS_CORE } else { model.xmlns.clone() }
+    push_xml_escaped(mut out, ns_core)
+    out.push_byte('"')
+    if use_m {
+        out.push_str(" xmlns:m=\"")
+        let ns_m: str = match model.xmlns_m {
+            .Some(v) => v.clone(),
+            .None => NS_MATERIAL,
+        }
+        push_xml_escaped(mut out, ns_m)
+        out.push_byte('"')
+    }
+    if use_p {
+        out.push_str(" xmlns:p=\"")
+        let ns_p: str = match model.xmlns_p {
+            .Some(v) => v.clone(),
+            .None => NS_PRODUCTION,
+        }
+        push_xml_escaped(mut out, ns_p)
+        out.push_byte('"')
+    }
+    match model.required_extensions {
+        .Some(req) => {
+            out.push_str(" requiredextensions=\"")
+            push_xml_escaped(mut out, req)
+            out.push_byte('"')
+        }
+        .None => {}
+    }
+    out.push_byte('>')
+    if pretty { out.push_byte('\n') }
+
+    // Top-level <metadata>
+    let mi: u64 = 0u64
+    while mi < model.metadata.len() {
+        push_metadata_entry(mut out, model.metadata[mi], "  ", pretty)
+        mi += 1u64
+    }
+
+    // <resources>
+    if pretty { out.push_str("  ") }
+    out.push_str("<resources>")
+    if pretty { out.push_byte('\n') }
+
+    let bm_tag: str = if opts.use_material_prefix { "m:basematerials" } else { "basematerials" }
+    let base_tag: str = if opts.use_material_prefix { "m:base" } else { "base" }
+
+    let gi: u64 = 0u64
+    while gi < model.base_materials.len() {
+        if pretty { out.push_str("    ") }
+        out.push_byte('<')
+        out.push_str(bm_tag)
+        out.push_str(" id=\"")
+        out.push_u64(model.base_materials[gi].id.to_u64())
+        out.push_str("\">")
+        if pretty { out.push_byte('\n') }
+        let bi: u64 = 0u64
+        while bi < model.base_materials[gi].materials.len() {
+            if pretty { out.push_str("      ") }
+            out.push_byte('<')
+            out.push_str(base_tag)
+            out.push_str(" name=\"")
+            push_xml_escaped(mut out, model.base_materials[gi].materials[bi].name)
+            out.push_str("\" displaycolor=\"")
+            let col_s: str = if model.base_materials[gi].materials[bi].display_color.is_empty() {
+                model.base_materials[gi].materials[bi].rgba.to_hex()
+            } else {
+                model.base_materials[gi].materials[bi].display_color.clone()
+            }
+            push_xml_escaped(mut out, col_s)
+            out.push_str("\"/>")
+            if pretty { out.push_byte('\n') }
+            bi += 1u64
+        }
+        if pretty { out.push_str("    ") }
+        out.push_str("</")
+        out.push_str(bm_tag)
+        out.push_byte('>')
+        if pretty { out.push_byte('\n') }
+        gi += 1u64
+    }
+
+    let oi: u64 = 0u64
+    while oi < model.objects.len() {
+        if pretty { out.push_str("    ") }
+        out.push_str("<object id=\"")
+        out.push_u64(model.objects[oi].id.to_u64())
+        out.push_byte('"')
+        if model.objects[oi].object_type != .Model {
+            out.push_str(" type=\"")
+            out.push_str(model.objects[oi].object_type.to_str())
+            out.push_byte('"')
+        }
+        match model.objects[oi].name {
+            .Some(nm) => {
+                out.push_str(" name=\"")
+                push_xml_escaped(mut out, nm)
+                out.push_byte('"')
+            }
+            .None => {}
+        }
+        match model.objects[oi].part_number {
+            .Some(pn) => {
+                out.push_str(" partnumber=\"")
+                push_xml_escaped(mut out, pn)
+                out.push_byte('"')
+            }
+            .None => {}
+        }
+        match model.objects[oi].pid {
+            .Some(pid) => {
+                out.push_str(" pid=\"")
+                out.push_u64(pid.to_u64())
+                out.push_byte('"')
+            }
+            .None => {}
+        }
+        match model.objects[oi].pindex {
+            .Some(pidx) => {
+                out.push_str(" pindex=\"")
+                out.push_u64(pidx.to_u64())
+                out.push_byte('"')
+            }
+            .None => {}
+        }
+        match model.objects[oi].uuid {
+            .Some(uid) => {
+                out.push_str(" p:UUID=\"")
+                push_xml_escaped(mut out, uid)
+                out.push_byte('"')
+            }
+            .None => {}
+        }
+        out.push_byte('>')
+        if pretty { out.push_byte('\n') }
+
+        if !model.objects[oi].metadata.is_empty() {
+            if pretty { out.push_str("      ") }
+            out.push_str("<metadatagroup>")
+            if pretty { out.push_byte('\n') }
+            let omi: u64 = 0u64
+            while omi < model.objects[oi].metadata.len() {
+                push_metadata_entry(mut out, model.objects[oi].metadata[omi], "        ", pretty)
+                omi += 1u64
+            }
+            if pretty { out.push_str("      ") }
+            out.push_str("</metadatagroup>")
+            if pretty { out.push_byte('\n') }
+        }
+
+        match model.objects[oi].mesh {
+            .Some(m) => {
+                if pretty { out.push_str("      ") }
+                out.push_str("<mesh>")
+                if pretty { out.push_byte('\n') }
+
+                if pretty { out.push_str("        ") }
+                out.push_str("<vertices>")
+                if pretty { out.push_byte('\n') }
+                let vi: u64 = 0u64
+                while vi < m.vertices.len() {
+                    let v: Vertex = m.vertices[vi]
+                    if pretty { out.push_str("          ") }
+                    out.push_str("<vertex x=\"")
+                    push_f64_compact(mut out, v.x)
+                    out.push_str("\" y=\"")
+                    push_f64_compact(mut out, v.y)
+                    out.push_str("\" z=\"")
+                    push_f64_compact(mut out, v.z)
+                    out.push_str("\"/>")
+                    if pretty { out.push_byte('\n') }
+                    vi += 1u64
+                }
+                if pretty { out.push_str("        ") }
+                out.push_str("</vertices>")
+                if pretty { out.push_byte('\n') }
+
+                if pretty { out.push_str("        ") }
+                out.push_str("<triangles>")
+                if pretty { out.push_byte('\n') }
+                let ti: u64 = 0u64
+                while ti < m.triangles.len() {
+                    let tr: Triangle = m.triangles[ti]
+                    if pretty { out.push_str("          ") }
+                    out.push_str("<triangle v1=\"")
+                    out.push_u64(tr.v1.to_u64())
+                    out.push_str("\" v2=\"")
+                    out.push_u64(tr.v2.to_u64())
+                    out.push_str("\" v3=\"")
+                    out.push_u64(tr.v3.to_u64())
+                    out.push_byte('"')
+                    match tr.pid {
+                        .Some(p) => { out.push_str(" pid=\""); out.push_u64(p.to_u64()); out.push_byte('"') }
+                        .None => {}
+                    }
+                    match tr.p1 {
+                        .Some(p) => { out.push_str(" p1=\""); out.push_u64(p.to_u64()); out.push_byte('"') }
+                        .None => {}
+                    }
+                    match tr.p2 {
+                        .Some(p) => { out.push_str(" p2=\""); out.push_u64(p.to_u64()); out.push_byte('"') }
+                        .None => {}
+                    }
+                    match tr.p3 {
+                        .Some(p) => { out.push_str(" p3=\""); out.push_u64(p.to_u64()); out.push_byte('"') }
+                        .None => {}
+                    }
+                    out.push_str("/>")
+                    if pretty { out.push_byte('\n') }
+                    ti += 1u64
+                }
+                if pretty { out.push_str("        ") }
+                out.push_str("</triangles>")
+                if pretty { out.push_byte('\n') }
+
+                if pretty { out.push_str("      ") }
+                out.push_str("</mesh>")
+                if pretty { out.push_byte('\n') }
+            }
+            .None => {}
+        }
+
+        if !model.objects[oi].components.is_empty() {
+            if pretty { out.push_str("      ") }
+            out.push_str("<components>")
+            if pretty { out.push_byte('\n') }
+            let ci: u64 = 0u64
+            while ci < model.objects[oi].components.len() {
+                if pretty { out.push_str("        ") }
+                out.push_str("<component objectid=\"")
+                out.push_u64(model.objects[oi].components[ci].object_id.to_u64())
+                out.push_byte('"')
+                match model.objects[oi].components[ci].path {
+                    .Some(cp) => {
+                        out.push_str(" p:path=\"")
+                        push_xml_escaped(mut out, cp)
+                        out.push_byte('"')
+                    }
+                    .None => {}
+                }
+                match model.objects[oi].components[ci].uuid {
+                    .Some(cu) => {
+                        out.push_str(" p:UUID=\"")
+                        push_xml_escaped(mut out, cu)
+                        out.push_byte('"')
+                    }
+                    .None => {}
+                }
+                match model.objects[oi].components[ci].transform {
+                    .Some(tx) => {
+                        push_transform_attr(mut out, tx)
+                    }
+                    .None => {}
+                }
+                out.push_str("/>")
+                if pretty { out.push_byte('\n') }
+                ci += 1u64
+            }
+            if pretty { out.push_str("      ") }
+            out.push_str("</components>")
+            if pretty { out.push_byte('\n') }
+        }
+
+        if pretty { out.push_str("    ") }
+        out.push_str("</object>")
+        if pretty { out.push_byte('\n') }
+        oi += 1u64
+    }
+
+    if pretty { out.push_str("  ") }
+    out.push_str("</resources>")
+    if pretty { out.push_byte('\n') }
+
+    // <build>
+    if pretty { out.push_str("  ") }
+    out.push_str("<build")
+    match model.build_uuid {
+        .Some(bu) => {
+            out.push_str(" p:UUID=\"")
+            push_xml_escaped(mut out, bu)
+            out.push_byte('"')
+        }
+        .None => {}
+    }
+    out.push_byte('>')
+    if pretty { out.push_byte('\n') }
+
+    let bi: u64 = 0u64
+    while bi < model.build_items.len() {
+        if pretty { out.push_str("    ") }
+        out.push_str("<item objectid=\"")
+        out.push_u64(model.build_items[bi].object_id.to_u64())
+        out.push_byte('"')
+        match model.build_items[bi].part_number {
+            .Some(pn) => {
+                out.push_str(" partnumber=\"")
+                push_xml_escaped(mut out, pn)
+                out.push_byte('"')
+            }
+            .None => {}
+        }
+        match model.build_items[bi].uuid {
+            .Some(iu) => {
+                out.push_str(" p:UUID=\"")
+                push_xml_escaped(mut out, iu)
+                out.push_byte('"')
+            }
+            .None => {}
+        }
+        match model.build_items[bi].transform {
+            .Some(tx) => {
+                push_transform_attr(mut out, tx)
+            }
+            .None => {}
+        }
+        if model.build_items[bi].metadata.is_empty() {
+            out.push_str("/>")
+            if pretty { out.push_byte('\n') }
+        } else {
+            out.push_byte('>')
+            if pretty { out.push_byte('\n') }
+            if pretty { out.push_str("      ") }
+            out.push_str("<metadatagroup>")
+            if pretty { out.push_byte('\n') }
+            let imi: u64 = 0u64
+            while imi < model.build_items[bi].metadata.len() {
+                push_metadata_entry(mut out, model.build_items[bi].metadata[imi], "        ", pretty)
+                imi += 1u64
+            }
+            if pretty { out.push_str("      ") }
+            out.push_str("</metadatagroup>")
+            if pretty { out.push_byte('\n') }
+            if pretty { out.push_str("    ") }
+            out.push_str("</item>")
+            if pretty { out.push_byte('\n') }
+        }
+        bi += 1u64
+    }
+
+    if pretty { out.push_str("  ") }
+    out.push_str("</build>")
+    if pretty { out.push_byte('\n') }
+    out.push_str("</model>")
+    if pretty { out.push_byte('\n') }
+}
+
+/// Serializes `model` to a standalone UTF-8 `.model` XML string.
+pub fn write_model_xml(model: Model, opts: WriteOptions) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    write_model_xml_into(model, opts, mut buf)
+    buf.to_str() ?? ""
+}
+
+priv fn canonical_content_types_xml() -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n  <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n</Types>\n"
+}
+
+priv fn canonical_rels_xml(model_path: str) -> str {
+    let norm: str = opc_normalize_path(model_path)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  <Relationship Target=\"/")
+    push_xml_escaped(mut out, norm)
+    out.push_str("\" Id=\"rel0\" Type=\"")
+    out.push_str(REL_TYPE_3DMODEL)
+    out.push_str("\"/>\n</Relationships>\n")
+    out.to_str() ?? ""
+}
+
+/// High-level canonical `.3mf` package writer supporting single-model and multi-model
+/// (Production Extension) containers.
+pub struct ThreeMfWriter {
+    pub options: WriteOptions
+    priv primary_model: Model
+    priv extra_models: Vec<PackageModel>
+}
+
+/// Creates a [[ThreeMfWriter]] initialized with `model` and default [[WriteOptions]].
+pub fn ThreeMfWriter.new(move model: Model) -> ThreeMfWriter {
+    ThreeMfWriter {
+        options: WriteOptions.default(),
+        primary_model: move model,
+        extra_models: Vec.new<PackageModel>(),
+    }
+}
+
+/// Sets the ZIP compression mode and DEFLATE level (`0..=9`).
+pub fn ThreeMfWriter.set_compression(mut w: ThreeMfWriter, compress: bool, level: u8) {
+    w.options.compress = compress
+    w.options.compression_level = level
+}
+
+/// Sets the primary model part path inside the OPC container (default `"3D/3dmodel.model"`).
+pub fn ThreeMfWriter.set_model_path(mut w: ThreeMfWriter, move path: str) {
+    w.options.model_path = move path
+}
+
+/// Toggles `<m:basematerials>`/`<m:base>` emission for `threemf 0.8.2` round-trip compatibility.
+pub fn ThreeMfWriter.set_use_material_prefix(mut w: ThreeMfWriter, use_prefix: bool) {
+    w.options.use_material_prefix = use_prefix
+}
+
+/// Adds an auxiliary Production Extension `.model` part (e.g. `"3D/Objects/part2.model"`).
+pub fn ThreeMfWriter.add_sub_model(mut w: ThreeMfWriter, path: str, move model: Model) {
+    w.extra_models.push(PackageModel {
+        path: opc_normalize_path(path),
+        model: move model,
+    })
+}
+
+/// Serializes the complete `.3mf` OPC ZIP archive.
+pub fn ThreeMfWriter.finish(move w: ThreeMfWriter) -> Vec<u8> fails { ThreeMfError } {
+    let model_path: str = opc_normalize_path(w.options.model_path)
+    if model_path.is_empty() {
+        fail .ZipMalformed
+    }
+    let zb: ZipBuilder = ZipBuilder.new()
+    let ct_xml: str = canonical_content_types_xml()
+    let rels_xml: str = canonical_rels_xml(model_path)
+
+    zb.add_entry("[Content_Types].xml", ct_xml, w.options.compress, w.options.compression_level)?
+    zb.add_entry("_rels/.rels", rels_xml, w.options.compress, w.options.compression_level)?
+
+    let primary_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    write_model_xml_into(w.primary_model, w.options, mut primary_buf)
+    zb.add_entry(model_path, primary_buf.view_of(), w.options.compress, w.options.compression_level)?
+
+    let i: u64 = 0u64
+    let n_extra: u64 = w.extra_models.len()
+    while i < n_extra {
+        let sub_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+        write_model_xml_into(w.extra_models[i].model, w.options, mut sub_buf)
+        zb.add_entry(
+            w.extra_models[i].path,
+            sub_buf.view_of(),
+            w.options.compress,
+            w.options.compression_level,
+        )?
+        i += 1u64
+    }
+
+    zb.finish()?
+}
+
+/// Serializes `model` into a canonical compressed `.3mf` ZIP archive with default options.
+pub fn write_3mf(model: Model) -> Vec<u8> fails { ThreeMfError } {
+    write_3mf_with_options(model, WriteOptions.default())?
+}
+
+/// Serializes `model` into a canonical `.3mf` ZIP archive using `opts`.
+pub fn write_3mf_with_options(model: Model, opts: WriteOptions) -> Vec<u8> fails { ThreeMfError } {
+    let model_path: str = opc_normalize_path(opts.model_path)
+    if model_path.is_empty() {
+        fail .ZipMalformed
+    }
+    let zb: ZipBuilder = ZipBuilder.new()
+    let ct_xml: str = canonical_content_types_xml()
+    let rels_xml: str = canonical_rels_xml(model_path)
+
+    zb.add_entry("[Content_Types].xml", ct_xml, opts.compress, opts.compression_level)?
+    zb.add_entry("_rels/.rels", rels_xml, opts.compress, opts.compression_level)?
+
+    let model_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    write_model_xml_into(model, opts, mut model_buf)
+    zb.add_entry(model_path, model_buf.view_of(), opts.compress, opts.compression_level)?
+
+    zb.finish()?
+}
+
+/// Convenience helper: wraps a single [[Mesh]] in a millimeter [[Model]] (object id 1 + build item 1)
+/// and serializes it into a canonical `.3mf` archive.
+pub fn write_mesh_3mf(move mesh: Mesh) -> Vec<u8> fails { ThreeMfError } {
+    let model: Model = Model.new()
+    model.objects.push(Object {
+        id: 1u32,
+        mesh: .Some(move mesh),
+    })
+    model.build_items.push(BuildItem {
+        object_id: 1u32,
+    })
+    write_3mf(model)?
+}

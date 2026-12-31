@@ -1,0 +1,230 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `OpcZipView`, `OpcEntryIter`,
+/// `parse_transform_bytes`, `scan_model_xml_summary`, and warmed `scan_3mf_summary`, plus
+/// `std.Tape` property round-trip tests and mutation-fuzzing zero-trap tests.
+namespace threemf_cad
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_opc_zip_walk(data: [u8]) -> u64 fails { ThreeMfError } {
+    let view: OpcZipView = OpcZipView.parse(data, ThreeMfLimits.default())?
+    let acc: u64 = view.entry_count
+    let it: OpcEntryIter = view.entries()
+    loop {
+        let .Some(e) = it.next() else { break }
+        acc += e.name.len() + e.payload.len() + e.uncompressed_size
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_xml_summary_scan(xml: [u8]) -> ModelSummary fails { ThreeMfError } {
+    scan_model_xml_summary(xml, ThreeMfLimits.default())?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_transform_and_color(xf_bytes: [u8], col_bytes: [u8]) -> u64 fails { ThreeMfError } {
+    let xf: Transform3D = parse_transform_bytes(xf_bytes, 0u64)?
+    let col: ColorRgba = ColorRgba.parse_bytes(col_bytes, 0u64)?
+    let v: Vertex = xf.apply_vertex(Vertex { x: 1.0, y: 2.0, z: 3.0 })
+    (v.x.abs().to_u64()) + col.r.to_u64() + col.a.to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_warm_3mf_summary(
+    data: [u8],
+    mut scratch: OpcScratch,
+    mut xml_buf: Vec<u8>,
+) -> ModelSummary fails { ThreeMfError } {
+    scan_3mf_summary(data, ThreeMfLimits.default(), mut scratch, mut xml_buf)?
+}
+
+test "budget_zero_alloc_opc_zip_view_and_entry_iter" {
+    let archive: Vec<u8> = write_mesh_3mf(make_box_mesh(4.0, 5.0, 6.0))?
+    let sum: u64 = zero_alloc_opc_zip_walk(archive.view_of())?
+    assert sum > 100u64
+}
+
+test "budget_zero_alloc_model_xml_streaming_scanner" {
+    let model: Model = Model.new()
+    model.metadata.push(MetadataEntry { name: "Title", value: "ZeroAllocModel" })
+    model.base_materials.push(BaseMaterialsGroup {
+        id: 1u32,
+        materials: [
+            BaseMaterial { name: "White", display_color: "#FFFFFF", rgba: ColorRgba { r: 255u8, g: 255u8, b: 255u8, a: 255u8 } },
+        ],
+    })
+    model.objects.push(Object { id: 2u32, mesh: .Some(make_box_mesh(10.0, 20.0, 30.0)) })
+    model.build_items.push(BuildItem { object_id: 2u32, transform: .Some(Transform3D.translation(1.0, 2.0, 3.0)) })
+
+    let xml_str: str = write_model_xml(model, WriteOptions.default())
+    let summary: ModelSummary = zero_alloc_xml_summary_scan(xml_str)?
+    assert summary.total_vertices == 8u64
+    assert summary.total_triangles == 12u64
+    assert summary.object_count == 1u64
+    assert summary.build_item_count == 1u64
+    assert summary.aabb.valid
+    assert approx(summary.aabb.max_z, 30.0, 1e-12)
+
+    let xf_ok: u64 = zero_alloc_transform_and_color("1 0 0 0 1 0 0 0 1 5 6 7", "#12345678")?
+    assert xf_ok == 6u64 + 0x12u64 + 0x78u64
+}
+
+test "budget_zero_alloc_warm_3mf_stored_and_deflated_summary" {
+    let m: Model = Model.new()
+    m.objects.push(Object { id: 1u32, mesh: .Some(make_box_mesh(3.0, 4.0, 5.0)) })
+    m.build_items.push(BuildItem { object_id: 1u32 })
+
+    // Warm Stored path: strictly 0 heap allocations
+    let stored: Vec<u8> = write_3mf_with_options(m, WriteOptions { compress: false })?
+    let scratch_s: OpcScratch = OpcScratch.new()
+    let xml_buf_s: Vec<u8> = Vec.with_capacity_u8(8192u64)
+    let sum_s: ModelSummary = zero_alloc_warm_3mf_summary(stored.view_of(), mut scratch_s, mut xml_buf_s)?
+    assert sum_s.total_vertices == 8u64
+    assert sum_s.total_triangles == 12u64
+
+    // Warm Deflated path: warm scratch once, then prove 0 heap allocations on repeated calls
+    let deflated: Vec<u8> = write_3mf_with_options(m, WriteOptions { compress: true, compression_level: 6u8 })?
+    let scratch_d: OpcScratch = OpcScratch.new()
+    let xml_buf_d: Vec<u8> = Vec.with_capacity_u8(8192u64)
+    let _ = scan_3mf_summary(deflated.view_of(), ThreeMfLimits.default(), mut scratch_d, mut xml_buf_d)?
+    let sum_d: ModelSummary = zero_alloc_warm_3mf_summary(deflated.view_of(), mut scratch_d, mut xml_buf_d)?
+    assert sum_d.total_vertices == 8u64
+    assert sum_d.total_triangles == 12u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Round-Trip & Fuzz Zero-Trap Tests
+// ---------------------------------------------------------------------------
+
+test "prop_random_box_mesh_roundtrip_and_volume_exact" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Use binary-exact multiples of 0.25 so float serialization & math are exact
+    let sx: f64 = (t.pick(40u64) + 1u64).to_f64() * 0.25
+    let sy: f64 = (t.pick(40u64) + 1u64).to_f64() * 0.25
+    let sz: f64 = (t.pick(40u64) + 1u64).to_f64() * 0.25
+    let tx: f64 = t.pick(80u64).to_f64() * 0.25 - 10.0
+    let ty: f64 = t.pick(80u64).to_f64() * 0.25 - 10.0
+    let tz: f64 = t.pick(80u64).to_f64() * 0.25 - 10.0
+    let compress: bool = t.pick(2u64) == 1u64
+    let use_m: bool = t.pick(2u64) == 1u64
+
+    let m: Model = Model.new()
+    let u_pick: u64 = t.pick(6u64)
+    m.unit = if u_pick == 0u64 { .Micron }
+        else if u_pick == 1u64 { .Millimeter }
+        else if u_pick == 2u64 { .Centimeter }
+        else if u_pick == 3u64 { .Inch }
+        else if u_pick == 4u64 { .Foot }
+        else { .Meter }
+    m.objects.push(Object { id: 1u32, mesh: .Some(make_box_mesh(sx, sy, sz)) })
+    m.build_items.push(BuildItem {
+        object_id: 1u32,
+        transform: .Some(Transform3D.translation(tx, ty, tz)),
+    })
+
+    let opts: WriteOptions = WriteOptions {
+        compress,
+        compression_level: 3u8,
+        use_material_prefix: use_m,
+        pretty: t.pick(2u64) == 1u64,
+    }
+    let archive: Vec<u8> = write_3mf_with_options(m, opts)?
+    let got: Model = read_and_validate_primary_model(archive.view_of(), ThreeMfLimits.default())?
+    assert got.unit == m.unit
+
+    let st: ModelSummary = model_build_stats(got, ThreeMfLimits.default())?
+    assert approx(st.total_signed_volume, sx * sy * sz, 1e-6)
+    assert approx(st.total_surface_area, 2.0 * (sx * sy + sy * sz + sz * sx), 1e-6)
+    assert approx(st.aabb.min_x, tx, 1e-9)
+    assert approx(st.aabb.max_x, tx + sx, 1e-9)
+    assert approx(st.aabb.min_y, ty, 1e-9)
+    assert approx(st.aabb.max_y, ty + sy, 1e-9)
+    assert approx(st.aabb.min_z, tz, 1e-9)
+    assert approx(st.aabb.max_z, tz + sz, 1e-9)
+}
+
+test "prop_transform_compose_associative_and_matches_sequential" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a: [f64; 12] = [0.0; 12]
+    let b: [f64; 12] = [0.0; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        a[i] = t.pick(17u64).to_f64() * 0.25 - 2.0
+        b[i] = t.pick(17u64).to_f64() * 0.25 - 2.0
+        i += 1u64
+    }
+    let ta: Transform3D = Transform3D.from_array(a)
+    let tb: Transform3D = Transform3D.from_array(b)
+    let tab: Transform3D = Transform3D.compose(ta, tb)
+    let v: Vertex = Vertex {
+        x: t.pick(21u64).to_f64() * 0.5 - 5.0,
+        y: t.pick(21u64).to_f64() * 0.5 - 5.0,
+        z: t.pick(21u64).to_f64() * 0.5 - 5.0,
+    }
+    let seq: Vertex = tb.apply_vertex(ta.apply_vertex(v))
+    let cmp: Vertex = tab.apply_vertex(v)
+    assert approx(seq.x, cmp.x, 1e-9)
+    assert approx(seq.y, cmp.y, 1e-9)
+    assert approx(seq.z, cmp.z, 1e-9)
+}
+
+test "prop_color_rgba_roundtrip_arbitrary" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let c: ColorRgba = ColorRgba {
+        r: t.pick(256u64).to_u8(),
+        g: t.pick(256u64).to_u8(),
+        b: t.pick(256u64).to_u8(),
+        a: t.pick(256u64).to_u8(),
+    }
+    let hex: str = c.to_hex()
+    let parsed: ColorRgba = ColorRgba.parse_bytes(hex, 0u64)?
+    assert parsed == c
+}
+
+test "fuzz_arbitrary_bytes_zero_traps_archive_and_xml" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(128u64)
+    let buf: Vec<u8> = Vec.with_capacity_u8(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let lim: ThreeMfLimits = ThreeMfLimits {
+        max_archive_bytes: 16_384u64,
+        max_uncompressed_bytes: 16_384u64,
+        max_vertices: 512u64,
+        max_triangles: 512u64,
+    }
+    let r_pkg: Result<ThreeMfPackage, ThreeMfError> = try read_package_with_limits(buf.view_of(), lim)
+    let r_xml: Result<Model, ThreeMfError> = try parse_model_xml(buf.view_of(), lim)
+    let r_sum: Result<ModelSummary, ThreeMfError> = try scan_model_xml_summary(buf.view_of(), lim)
+    assert r_pkg.is_ok() || r_pkg.is_err()
+    assert r_xml.is_ok() || r_xml.is_err()
+    assert r_sum.is_ok() || r_sum.is_err()
+}
+
+test "fuzz_mutated_valid_3mf_never_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let archive: Vec<u8> = write_mesh_3mf(make_box_mesh(2.0, 3.0, 4.0))?
+    let mut_buf: Vec<u8> = archive.clone()
+    let n: u64 = mut_buf.len()
+    let flips: u64 = t.pick(6u64) + 1u64
+    let f: u64 = 0u64
+    while f < flips {
+        let idx: u64 = t.pick(n)
+        mut_buf[idx] = mut_buf[idx] ^ (t.pick(255u64) + 1u64).to_u8()
+        f += 1u64
+    }
+    let lim: ThreeMfLimits = ThreeMfLimits {
+        max_archive_bytes: 65_536u64,
+        max_uncompressed_bytes: 65_536u64,
+        max_vertices: 1024u64,
+        max_triangles: 1024u64,
+    }
+    let _ = try read_package_with_limits(mut_buf.view_of(), lim)
+    let _ = try read_models_with_limits(mut_buf.view_of(), lim)
+}

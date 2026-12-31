@@ -1,0 +1,788 @@
+/// Zero-allocation OPC / ZIP container reader (`OpcZipView`, `OpcEntryIter`, `OpcScratch`),
+/// OPC `[Content_Types].xml` / `_rels/.rels` resolution, and deterministic ZIP archive writer.
+namespace threemf_cad
+
+priv const SIG_LOCAL: u32 = 0x0403_4b50u32
+priv const SIG_CENTRAL: u32 = 0x0201_4b50u32
+priv const SIG_EOCD: u32 = 0x0605_4b50u32
+priv const SIG_ZIP64_EOCD: u32 = 0x0606_4b50u32
+priv const SIG_ZIP64_LOCATOR: u32 = 0x0706_4b50u32
+
+priv const FLAG_ENCRYPTED: u16 = 0x0001u16
+priv const FLAG_DESCRIPTOR: u16 = 0x0008u16
+priv const FLAG_ENHANCED: u16 = 0x0010u16
+priv const FLAG_PATCHED: u16 = 0x0020u16
+priv const FLAG_STRONG: u16 = 0x0040u16
+priv const FLAG_UTF8: u16 = 0x0800u16
+priv const FLAG_CENTRAL_ENCRYPTED: u16 = 0x2000u16
+priv const UNSUPPORTED_FLAG_MASK: u16 =
+    FLAG_ENCRYPTED | FLAG_ENHANCED | FLAG_PATCHED | FLAG_STRONG | FLAG_CENTRAL_ENCRYPTED
+
+priv const ZIP_U16_SENTINEL: u64 = 0xFFFFu64
+priv const ZIP_U32_SENTINEL: u64 = 0xFFFF_FFFFu64
+priv const MAX_EOCD_SCAN: u64 = 65_557u64
+
+/// Compression method of a ZIP entry.
+@derive(Copy, Eq, Show)
+pub enum ZipMethod {
+    Stored
+    Deflated
+}
+
+/// Zero-copy metadata and compressed payload slice for one validated ZIP entry.
+@derive(Copy)
+pub struct OpcEntry {
+    pub name: [u8]
+    pub payload: [u8]
+    pub method: ZipMethod
+    pub crc32: u32
+    pub uncompressed_size: u64
+    pub local_offset: u64
+    pub local_end: u64
+}
+
+/// Zero-allocation validated view over a `.3mf` ZIP/OPC byte buffer.
+@derive(Copy)
+pub struct OpcZipView {
+    pub data: [u8]
+    pub cd_offset: u64
+    pub cd_size: u64
+    pub entry_count: u64
+}
+
+/// Zero-allocation streaming iterator over central-directory entries of an [[OpcZipView]].
+@derive(Copy)
+pub struct OpcEntryIter {
+    priv data: [u8]
+    priv pos: u64
+    priv end: u64
+    priv cd_offset: u64
+    priv remaining: u64
+}
+
+/// Reusable decompression workspace for zero-allocation repeated entry extraction.
+pub struct OpcScratch {
+    priv inflate: std.compress.deflate.InflateScratch
+}
+
+/// Creates a new reusable [[OpcScratch]].
+pub fn OpcScratch.new() -> OpcScratch {
+    OpcScratch {
+        inflate: std.compress.deflate.InflateScratch.new(),
+    }
+}
+
+/// Returns a zero-allocation iterator over all entries in central-directory order.
+pub fn OpcZipView.entries(view: OpcZipView) -> OpcEntryIter {
+    OpcEntryIter {
+        data: view.data,
+        pos: view.cd_offset,
+        end: view.cd_offset + view.cd_size,
+        cd_offset: view.cd_offset,
+        remaining: view.entry_count,
+    }
+}
+
+priv fn parse_zip64_extra(
+    extra: [u8],
+    need_plain: bool,
+    need_comp: bool,
+    need_off: bool,
+    need_disk: bool,
+    mut plain: u64,
+    mut comp: u64,
+    mut off: u64,
+    mut disk: u64,
+) fails { ThreeMfError } {
+    let p: u64 = 0u64
+    let n: u64 = extra.len()
+    while p + 4u64 <= n {
+        let header_id: u16 = std.bytes.load_u16_le(extra, p)
+        let sz: u64 = std.bytes.load_u16_le(extra, p + 2u64).to_u64()
+        let body_start: u64 = p + 4u64
+        if sz > n - body_start {
+            fail .ZipMalformed
+        }
+        if header_id == 0x0001u16 {
+            let cur: u64 = body_start
+            let body_end: u64 = body_start + sz
+            if need_plain {
+                if cur + 8u64 > body_end { fail .ZipMalformed }
+                plain = std.bytes.load_u64_le(extra, cur)
+                cur += 8u64
+            }
+            if need_comp {
+                if cur + 8u64 > body_end { fail .ZipMalformed }
+                comp = std.bytes.load_u64_le(extra, cur)
+                cur += 8u64
+            }
+            if need_off {
+                if cur + 8u64 > body_end { fail .ZipMalformed }
+                off = std.bytes.load_u64_le(extra, cur)
+                cur += 8u64
+            }
+            if need_disk {
+                if cur + 4u64 > body_end { fail .ZipMalformed }
+                disk = std.bytes.load_u32_le(extra, cur).to_u64()
+            }
+            return
+        }
+        p = body_start + sz
+    }
+    fail .ZipMalformed
+}
+
+priv fn read_cd_entry_at(
+    data: [u8],
+    pos: u64,
+    cd_end: u64,
+    cd_offset: u64,
+) -> (OpcEntry, u64) fails { ThreeMfError } {
+    if pos + 46u64 > cd_end {
+        fail .ZipTruncated
+    }
+    if std.bytes.load_u32_le(data, pos) != SIG_CENTRAL {
+        fail .ZipMalformed
+    }
+    let flags: u16 = std.bytes.load_u16_le(data, pos + 8u64)
+    if (flags & UNSUPPORTED_FLAG_MASK) != 0u16 {
+        fail .ZipUnsupportedFeature { flags }
+    }
+    let method_raw: u16 = std.bytes.load_u16_le(data, pos + 10u64)
+    let method: ZipMethod = if method_raw == 0u16 {
+        .Stored
+    } else if method_raw == 8u16 {
+        .Deflated
+    } else {
+        fail .ZipUnsupportedMethod { method: method_raw }
+    }
+    let crc32: u32 = std.bytes.load_u32_le(data, pos + 16u64)
+    let comp_size: u64 = std.bytes.load_u32_le(data, pos + 20u64).to_u64()
+    let plain_size: u64 = std.bytes.load_u32_le(data, pos + 24u64).to_u64()
+    let name_len: u64 = std.bytes.load_u16_le(data, pos + 28u64).to_u64()
+    let extra_len: u64 = std.bytes.load_u16_le(data, pos + 30u64).to_u64()
+    let comment_len: u64 = std.bytes.load_u16_le(data, pos + 32u64).to_u64()
+    let disk: u64 = std.bytes.load_u16_le(data, pos + 34u64).to_u64()
+    let local_off: u64 = std.bytes.load_u32_le(data, pos + 42u64).to_u64()
+
+    let name_start: u64 = pos + 46u64
+    if name_len > cd_end - name_start {
+        fail .ZipTruncated
+    }
+    let name_end: u64 = name_start + name_len
+    if extra_len > cd_end - name_end {
+        fail .ZipTruncated
+    }
+    let extra_end: u64 = name_end + extra_len
+    if comment_len > cd_end - extra_end {
+        fail .ZipTruncated
+    }
+    let next_pos: u64 = extra_end + comment_len
+
+    if name_len == 0u64 {
+        fail .ZipMalformed
+    }
+    let name_slice: [u8] = data[name_start..name_end]
+    if std.bytes.find_byte(name_slice, 0u64, name_len, 0u8) < name_len {
+        fail .ZipMalformed
+    }
+    if !std.bytes.is_valid_utf8(name_slice) {
+        fail .InvalidUtf8
+    }
+
+    let need_plain: bool = plain_size == ZIP_U32_SENTINEL
+    let need_comp: bool = comp_size == ZIP_U32_SENTINEL
+    let need_off: bool = local_off == ZIP_U32_SENTINEL
+    let need_disk: bool = disk == ZIP_U16_SENTINEL
+    if need_plain || need_comp || need_off || need_disk {
+        parse_zip64_extra(
+            data[name_end..extra_end],
+            need_plain,
+            need_comp,
+            need_off,
+            need_disk,
+            mut plain_size,
+            mut comp_size,
+            mut local_off,
+            mut disk,
+        )?
+    }
+    if disk != 0u64 {
+        fail .ZipUnsupportedFeature { flags }
+    }
+
+    // Validate matching local file header
+    if local_off > cd_offset || cd_offset - local_off < 30u64 {
+        fail .ZipMalformed
+    }
+    if std.bytes.load_u32_le(data, local_off) != SIG_LOCAL {
+        fail .ZipMalformed
+    }
+    let l_flags: u16 = std.bytes.load_u16_le(data, local_off + 6u64)
+    if (l_flags & UNSUPPORTED_FLAG_MASK) != 0u16 {
+        fail .ZipUnsupportedFeature { flags: l_flags }
+    }
+    if (l_flags & FLAG_DESCRIPTOR) != (flags & FLAG_DESCRIPTOR) {
+        fail .ZipMalformed
+    }
+    let l_method: u16 = std.bytes.load_u16_le(data, local_off + 8u64)
+    if l_method != method_raw {
+        fail .ZipMalformed
+    }
+    let l_crc: u32 = std.bytes.load_u32_le(data, local_off + 14u64)
+    let l_comp: u64 = std.bytes.load_u32_le(data, local_off + 18u64).to_u64()
+    let l_plain: u64 = std.bytes.load_u32_le(data, local_off + 22u64).to_u64()
+    let l_name_len: u64 = std.bytes.load_u16_le(data, local_off + 26u64).to_u64()
+    let l_extra_len: u64 = std.bytes.load_u16_le(data, local_off + 28u64).to_u64()
+
+    let l_name_start: u64 = local_off + 30u64
+    if l_name_len != name_len || l_name_len > cd_offset - l_name_start {
+        fail .ZipMalformed
+    }
+    let l_name_end: u64 = l_name_start + l_name_len
+    if !std.bytes.eq(data[l_name_start..l_name_end], name_slice) {
+        fail .ZipMalformed
+    }
+    if l_extra_len > cd_offset - l_name_end {
+        fail .ZipMalformed
+    }
+    let payload_start: u64 = l_name_end + l_extra_len
+    if comp_size > cd_offset - payload_start {
+        fail .ZipOverlap
+    }
+    let payload_end: u64 = payload_start + comp_size
+
+    if (flags & FLAG_DESCRIPTOR) == 0u16 {
+        if l_crc != crc32 {
+            fail .ZipMalformed
+        }
+        if l_comp != ZIP_U32_SENTINEL && l_comp != comp_size {
+            fail .ZipMalformed
+        }
+        if l_plain != ZIP_U32_SENTINEL && l_plain != plain_size {
+            fail .ZipMalformed
+        }
+    }
+
+    let entry: OpcEntry = OpcEntry {
+        name: name_slice,
+        payload: data[payload_start..payload_end],
+        method,
+        crc32,
+        uncompressed_size: plain_size,
+        local_offset: local_off,
+        local_end: payload_end,
+    }
+    (entry, next_pos)
+}
+
+/// Advances the iterator, returning the next validated [[OpcEntry]] or `.None`.
+pub fn OpcEntryIter.next(mut it: OpcEntryIter) -> Option<OpcEntry> {
+    if it.remaining == 0u64 || it.pos >= it.end {
+        return .None
+    }
+    let res: Result<(OpcEntry, u64), ThreeMfError> =
+        try read_cd_entry_at(it.data, it.pos, it.end, it.cd_offset)
+    match res {
+        .Ok((entry, next_pos)) => {
+            it.pos = next_pos
+            it.remaining -= 1u64
+            .Some(entry)
+        }
+        .Err(_) => {
+            it.remaining = 0u64
+            .None
+        }
+    }
+}
+
+priv fn find_eocd(data: [u8]) -> u64 fails { ThreeMfError } {
+    let n: u64 = data.len()
+    if n < 22u64 {
+        fail .ZipTruncated
+    }
+    let min_pos: u64 = if n > MAX_EOCD_SCAN { n - MAX_EOCD_SCAN } else { 0u64 }
+    let pos: u64 = n - 22u64
+    loop {
+        if std.bytes.load_u32_le(data, pos) == SIG_EOCD {
+            let comment_len: u64 = std.bytes.load_u16_le(data, pos + 20u64).to_u64()
+            if pos + 22u64 + comment_len == n {
+                return pos
+            }
+        }
+        if pos == min_pos {
+            break
+        }
+        pos -= 1u64
+    }
+    fail .ZipTruncated
+}
+
+priv fn verify_out_of_order_overlap(data: [u8], cd_offset: u64, cd_end: u64, count: u64) fails { ThreeMfError } {
+    let p1: u64 = cd_offset
+    let i: u64 = 0u64
+    while i < count {
+        let (e1, next1) = read_cd_entry_at(data, p1, cd_end, cd_offset)?
+        let p2: u64 = next1
+        let j: u64 = i + 1u64
+        while j < count {
+            let (e2, next2) = read_cd_entry_at(data, p2, cd_end, cd_offset)?
+            if e1.local_offset < e2.local_end && e2.local_offset < e1.local_end {
+                fail .ZipOverlap
+            }
+            p2 = next2
+            j += 1u64
+        }
+        p1 = next1
+        i += 1u64
+    }
+}
+
+/// Validates and parses a `.3mf` ZIP/OPC container header and central directory with
+/// zero heap allocations (`@budget(max_heap_allocs: 0)` safe).
+pub fn OpcZipView.parse(data: [u8], limits: ThreeMfLimits) -> OpcZipView fails { ThreeMfError } {
+    let n: u64 = data.len()
+    if n > limits.max_archive_bytes {
+        fail .ArchiveTooLarge { size: n, limit: limits.max_archive_bytes }
+    }
+    let eocd_pos: u64 = find_eocd(data)?
+    let disk_no: u64 = std.bytes.load_u16_le(data, eocd_pos + 4u64).to_u64()
+    let cd_disk: u64 = std.bytes.load_u16_le(data, eocd_pos + 6u64).to_u64()
+    let entries_disk: u64 = std.bytes.load_u16_le(data, eocd_pos + 8u64).to_u64()
+    let entry_count: u64 = std.bytes.load_u16_le(data, eocd_pos + 10u64).to_u64()
+    let cd_size: u64 = std.bytes.load_u32_le(data, eocd_pos + 12u64).to_u64()
+    let cd_offset: u64 = std.bytes.load_u32_le(data, eocd_pos + 16u64).to_u64()
+
+    let is_zip64: bool = disk_no == ZIP_U16_SENTINEL
+        || cd_disk == ZIP_U16_SENTINEL
+        || entries_disk == ZIP_U16_SENTINEL
+        || entry_count == ZIP_U16_SENTINEL
+        || cd_size == ZIP_U32_SENTINEL
+        || cd_offset == ZIP_U32_SENTINEL
+
+    if is_zip64 {
+        if eocd_pos < 20u64 {
+            fail .ZipMalformed
+        }
+        let loc_pos: u64 = eocd_pos - 20u64
+        if std.bytes.load_u32_le(data, loc_pos) != SIG_ZIP64_LOCATOR {
+            fail .ZipMalformed
+        }
+        let z64_disk: u32 = std.bytes.load_u32_le(data, loc_pos + 4u64)
+        let z64_off: u64 = std.bytes.load_u64_le(data, loc_pos + 8u64)
+        let z64_total_disks: u32 = std.bytes.load_u32_le(data, loc_pos + 16u64)
+        if z64_disk != 0u32 || z64_total_disks > 1u32 {
+            fail .ZipUnsupportedFeature { flags: 0u16 }
+        }
+        if z64_off > loc_pos || loc_pos - z64_off < 56u64 {
+            fail .ZipMalformed
+        }
+        if std.bytes.load_u32_le(data, z64_off) != SIG_ZIP64_EOCD {
+            fail .ZipMalformed
+        }
+        let z64_rec_size: u64 = std.bytes.load_u64_le(data, z64_off + 4u64)
+        if z64_rec_size < 44u64 || z64_rec_size > loc_pos - z64_off - 12u64 {
+            fail .ZipMalformed
+        }
+        disk_no = std.bytes.load_u32_le(data, z64_off + 16u64).to_u64()
+        cd_disk = std.bytes.load_u32_le(data, z64_off + 20u64).to_u64()
+        entries_disk = std.bytes.load_u64_le(data, z64_off + 24u64)
+        entry_count = std.bytes.load_u64_le(data, z64_off + 32u64)
+        cd_size = std.bytes.load_u64_le(data, z64_off + 40u64)
+        cd_offset = std.bytes.load_u64_le(data, z64_off + 48u64)
+    }
+
+    if disk_no != 0u64 || cd_disk != 0u64 || entries_disk != entry_count {
+        fail .ZipUnsupportedFeature { flags: 0u16 }
+    }
+    if entry_count > limits.max_entries {
+        fail .ZipTooManyEntries { count: entry_count, limit: limits.max_entries }
+    }
+    if cd_offset > eocd_pos || cd_size > eocd_pos - cd_offset {
+        fail .ZipMalformed
+    }
+
+    let cd_end: u64 = cd_offset + cd_size
+    let pos: u64 = cd_offset
+    let prev_end: u64 = 0u64
+    let in_order: bool = true
+    let total_plain: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entry_count {
+        let (entry, next_pos) = read_cd_entry_at(data, pos, cd_end, cd_offset)?
+        if entry.uncompressed_size > limits.max_uncompressed_bytes {
+            fail .ZipUncompressedTooLarge {
+                size: entry.uncompressed_size,
+                limit: limits.max_uncompressed_bytes,
+            }
+        }
+        if entry.uncompressed_size > limits.max_uncompressed_bytes - total_plain {
+            fail .ZipUncompressedTooLarge {
+                size: limits.max_uncompressed_bytes,
+                limit: limits.max_uncompressed_bytes,
+            }
+        }
+        total_plain += entry.uncompressed_size
+        if entry.local_offset < prev_end {
+            in_order = false
+        }
+        prev_end = entry.local_end
+        pos = next_pos
+        i += 1u64
+    }
+    if pos != cd_end {
+        fail .ZipMalformed
+    }
+    if !in_order {
+        verify_out_of_order_overlap(data, cd_offset, cd_end, entry_count)?
+    }
+
+    OpcZipView {
+        data,
+        cd_offset,
+        cd_size,
+        entry_count,
+    }
+}
+
+/// Normalizes an OPC part path (`"/3D/3dmodel.model"` -> `"3D/3dmodel.model"`, backslashes to `/`,
+/// resolving `.` and `..` segments).
+pub fn opc_normalize_path(raw: str) -> str {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let parts: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (b[i] == '/' || b[i] == '\\') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        while i < n && b[i] != '/' && b[i] != '\\' {
+            i += 1u64
+        }
+        let seg: [u8] = b[start..i]
+        if std.bytes.eq(seg, ".") {
+            // skip current-dir marker
+        } else if std.bytes.eq(seg, "..") {
+            if !parts.is_empty() {
+                let _ = parts.try_pop()
+            }
+        } else {
+            let s: str = std.text.from_utf8_slice(seg) ?? ""
+            parts.push(move s)
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let k: u64 = 0u64
+    let m: u64 = parts.len()
+    while k < m {
+        if k > 0u64 {
+            out.push_byte('/')
+        }
+        out.push_str(parts[k])
+        k += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Resolves an OPC target path relative to `base_part` (for example `base_part = "3D/3dmodel.model"`
+/// and `target = "Objects/part1.model"` -> `"3D/Objects/part1.model"`; leading `/` is package-root).
+pub fn opc_resolve_target(base_part: str, target: str) -> str {
+    let tb: [u8] = target
+    if tb.len() > 0u64 && (tb[0u64] == '/' || tb[0u64] == '\\') {
+        return opc_normalize_path(target)
+    }
+    let bb: [u8] = base_part
+    match std.bytes.rfind_byte(bb, '/') {
+        .Some(slash) => {
+            let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slash + 1u64 + tb.len())
+            combined.push_bytes(bb[0u64..slash + 1u64])
+            combined.push_bytes(tb)
+            let s: str = combined.to_str() ?? target.clone()
+            opc_normalize_path(s)
+        }
+        .None => opc_normalize_path(target),
+    }
+}
+
+/// Case-insensitive ASCII equality for OPC part path matching (per ISO/IEC 29500-2).
+pub fn opc_path_eq_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    let a0: u64 = if a.len() > 0u64 && (a[0u64] == '/' || a[0u64] == '\\') { 1u64 } else { 0u64 }
+    let b0: u64 = if b.len() > 0u64 && (b[0u64] == '/' || b[0u64] == '\\') { 1u64 } else { 0u64 }
+    let la: u64 = a.len() - a0
+    let lb: u64 = b.len() - b0
+    if la != lb {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < la {
+        let ca: u8 = a[a0 + i]
+        let cb: u8 = b[b0 + i]
+        let na: u8 = if ca == '\\' { '/' } else if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let nb: u8 = if cb == '\\' { '/' } else if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if na != nb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Finds an entry by OPC path (case-insensitive ASCII, ignoring leading `/` and `\` vs `/`).
+pub fn OpcZipView.find_entry(view: OpcZipView, path: [u8]) -> Option<OpcEntry> {
+    let pos: u64 = view.cd_offset
+    let cd_end: u64 = view.cd_offset + view.cd_size
+    let rem: u64 = view.entry_count
+    while rem > 0u64 && pos < cd_end {
+        let res: Result<(OpcEntry, u64), ThreeMfError> =
+            try read_cd_entry_at(view.data, pos, cd_end, view.cd_offset)
+        match res {
+            .Ok((entry, next_pos)) => {
+                if opc_path_eq_ignore_ascii_case(entry.name, path) {
+                    return .Some(entry)
+                }
+                pos = next_pos
+                rem -= 1u64
+            }
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `name` ends with `".model"` (case-insensitive ASCII).
+pub fn is_model_entry_name(name: [u8]) -> bool {
+    let n: u64 = name.len()
+    if n < 6u64 {
+        return false
+    }
+    let s: [u8] = name[n - 6u64..n]
+    s[0u64] == '.'
+        && (s[1u64] == 'm' || s[1u64] == 'M')
+        && (s[2u64] == 'o' || s[2u64] == 'O')
+        && (s[3u64] == 'd' || s[3u64] == 'D')
+        && (s[4u64] == 'e' || s[4u64] == 'E')
+        && (s[5u64] == 'l' || s[5u64] == 'L')
+}
+
+/// Extracts `entry` (Stored or Deflated) into `out` (appending onto `out`), verifying both
+/// uncompressed length and IEEE CRC-32. Reuses `scratch` across calls; warm calls with a
+/// sufficiently large `out` buffer perform zero heap allocations.
+pub fn extract_entry_into(
+    entry: OpcEntry,
+    limits: ThreeMfLimits,
+    mut scratch: OpcScratch,
+    mut out: Vec<u8>,
+) -> u64 fails { ThreeMfError } {
+    let expected: u64 = entry.uncompressed_size
+    if expected > limits.max_uncompressed_bytes {
+        fail .ZipUncompressedTooLarge {
+            size: expected,
+            limit: limits.max_uncompressed_bytes,
+        }
+    }
+    let base: u64 = out.len()
+    errdefer out.truncate(base)
+
+    match entry.method {
+        .Stored => {
+            if entry.payload.len() != expected {
+                fail .ZipSizeMismatch { expected, actual: entry.payload.len() }
+            }
+            let crc: u32 = std.hash.crc32(entry.payload)
+            if crc != entry.crc32 {
+                fail .ZipCrcMismatch { expected: entry.crc32, actual: crc }
+            }
+            out.reserve_u8(expected)
+            out.push_bytes(entry.payload)
+            expected
+        }
+        .Deflated => {
+            let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+                max_out: expected,
+                max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+                size_hint: expected,
+            }
+            let inf: std.compress.deflate.InflatedInto = try {
+                std.compress.deflate.inflate_consumed_with_scratch_into(
+                    entry.payload,
+                    opts,
+                    std.compress.deflate.WINDOW,
+                    mut scratch.inflate,
+                    mut out,
+                )?
+            } catch {
+                std.compress.deflate.Error.OutputTooLarge => fail .ZipUncompressedTooLarge {
+                    size: expected,
+                    limit: limits.max_uncompressed_bytes,
+                },
+                _ => fail .ZipInflateFailed,
+            }
+            if inf.consumed != entry.payload.len() {
+                fail .ZipInflateFailed
+            }
+            if inf.written != expected {
+                fail .ZipSizeMismatch { expected, actual: inf.written }
+            }
+            let decoded: [u8] = out.view_of()[base..base + inf.written]
+            let crc: u32 = std.hash.crc32(decoded)
+            if crc != entry.crc32 {
+                fail .ZipCrcMismatch { expected: entry.crc32, actual: crc }
+            }
+            inf.written
+        }
+    }
+}
+
+/// Extracts `entry` into a freshly allocated `Vec<u8>`.
+pub fn extract_entry(entry: OpcEntry, limits: ThreeMfLimits, mut scratch: OpcScratch) -> Vec<u8> fails { ThreeMfError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(entry.uncompressed_size)
+    let _ = extract_entry_into(entry, limits, mut scratch, mut out)?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic ZIP Writer (Stored + Deflate, CRC-32, UTF-8 flag)
+// ---------------------------------------------------------------------------
+
+priv struct ZipPendingEntry {
+    priv name: str
+    priv method: u16
+    priv crc32: u32
+    priv comp_size: u32
+    priv plain_size: u32
+    priv local_offset: u32
+}
+
+/// Deterministic ZIP container builder for `.3mf` OPC packages.
+pub struct ZipBuilder {
+    priv out: std.bytes.Bytes
+    priv entries: Vec<ZipPendingEntry>
+    priv comp_scratch: std.compress.deflate.CompressScratch
+    priv comp_buf: Vec<u8>
+}
+
+/// Creates a new empty [[ZipBuilder]].
+pub fn ZipBuilder.new() -> ZipBuilder {
+    ZipBuilder {
+        out: std.bytes.Bytes.with_capacity(4096u64),
+        entries: Vec.new<ZipPendingEntry>(),
+        comp_scratch: std.compress.deflate.CompressScratch.new(),
+        comp_buf: Vec.new<u8>(),
+    }
+}
+
+/// Adds a file entry (`compress = true` uses raw RFC 1951 Deflate at `level`; `false` uses Stored).
+pub fn ZipBuilder.add_entry(
+    mut zb: ZipBuilder,
+    name: str,
+    payload: [u8],
+    compress: bool,
+    level: u8,
+) fails { ThreeMfError } {
+    let name_bytes: [u8] = name
+    if name_bytes.len() == 0u64 || name_bytes.len() > 65_535u64 {
+        fail .ZipMalformed
+    }
+    if payload.len() > ZIP_U32_SENTINEL {
+        fail .ZipUncompressedTooLarge { size: payload.len(), limit: ZIP_U32_SENTINEL }
+    }
+    let crc: u32 = std.hash.crc32(payload)
+    let local_offset: u64 = zb.out.len()
+    if local_offset > ZIP_U32_SENTINEL {
+        fail .ZipMalformed
+    }
+
+    let use_deflate: bool = compress && payload.len() > 0u64
+    let method: u16 = if use_deflate { 8u16 } else { 0u16 }
+
+    zb.comp_buf.clear()
+    let data_to_write: [u8] = if use_deflate {
+        let _ = std.compress.deflate.deflate_level_with_scratch_into(
+            payload,
+            level,
+            mut zb.comp_scratch,
+            mut zb.comp_buf,
+        )
+        zb.comp_buf.view_of()
+    } else {
+        payload
+    }
+    let comp_len: u64 = data_to_write.len()
+    if comp_len > ZIP_U32_SENTINEL {
+        fail .ZipMalformed
+    }
+
+    // Local file header (30 bytes + name + payload)
+    zb.out.push_u32_le(SIG_LOCAL)
+    zb.out.push_u16_le(20u16)           // version needed: 2.0
+    zb.out.push_u16_le(FLAG_UTF8)       // UTF-8 filename flag
+    zb.out.push_u16_le(method)
+    zb.out.push_u16_le(0u16)            // deterministic DOS mod time (00:00:00)
+    zb.out.push_u16_le(0x0021u16)       // deterministic DOS mod date (1980-01-01)
+    zb.out.push_u32_le(crc)
+    zb.out.push_u32_le(comp_len.to_u32())
+    zb.out.push_u32_le(payload.len().to_u32())
+    zb.out.push_u16_le(name_bytes.len().to_u16())
+    zb.out.push_u16_le(0u16)            // extra len
+    zb.out.push_bytes(name_bytes)
+    zb.out.push_bytes(data_to_write)
+
+    zb.entries.push(ZipPendingEntry {
+        name: name.clone(),
+        method,
+        crc32: crc,
+        comp_size: comp_len.to_u32(),
+        plain_size: payload.len().to_u32(),
+        local_offset: local_offset.to_u32(),
+    })
+}
+
+/// Finalizes the Central Directory + End of Central Directory and returns the complete ZIP bytes.
+pub fn ZipBuilder.finish(move zb: ZipBuilder) -> Vec<u8> fails { ThreeMfError } {
+    let cd_offset: u64 = zb.out.len()
+    if cd_offset > ZIP_U32_SENTINEL || zb.entries.len() > 65_535u64 {
+        fail .ZipMalformed
+    }
+    let i: u64 = 0u64
+    let n: u64 = zb.entries.len()
+    while i < n {
+        let name_bytes: [u8] = zb.entries[i].name
+        zb.out.push_u32_le(SIG_CENTRAL)
+        zb.out.push_u16_le(20u16)           // version made by
+        zb.out.push_u16_le(20u16)           // version needed
+        zb.out.push_u16_le(FLAG_UTF8)
+        zb.out.push_u16_le(zb.entries[i].method)
+        zb.out.push_u16_le(0u16)
+        zb.out.push_u16_le(0x0021u16)
+        zb.out.push_u32_le(zb.entries[i].crc32)
+        zb.out.push_u32_le(zb.entries[i].comp_size)
+        zb.out.push_u32_le(zb.entries[i].plain_size)
+        zb.out.push_u16_le(name_bytes.len().to_u16())
+        zb.out.push_u16_le(0u16)            // extra len
+        zb.out.push_u16_le(0u16)            // comment len
+        zb.out.push_u16_le(0u16)            // disk start
+        zb.out.push_u16_le(0u16)            // internal attrs
+        zb.out.push_u32_le(0u32)            // external attrs
+        zb.out.push_u32_le(zb.entries[i].local_offset)
+        zb.out.push_bytes(name_bytes)
+        i += 1u64
+    }
+    let cd_size: u64 = zb.out.len() - cd_offset
+    if cd_size > ZIP_U32_SENTINEL {
+        fail .ZipMalformed
+    }
+    // End of Central Directory (22 bytes)
+    zb.out.push_u32_le(SIG_EOCD)
+    zb.out.push_u16_le(0u16)
+    zb.out.push_u16_le(0u16)
+    zb.out.push_u16_le(n.to_u16())
+    zb.out.push_u16_le(n.to_u16())
+    zb.out.push_u32_le(cd_size.to_u32())
+    zb.out.push_u32_le(cd_offset.to_u32())
+    zb.out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move zb.out)
+}

@@ -1,0 +1,2077 @@
+/// Specialized high-speed DOM-less streaming XML parser for 3MF Core Specification v1.2.3,
+/// Materials & Properties Extension, Production Extension, and OPC `[Content_Types].xml` /
+/// `_rels/*.rels` XML parts.
+///
+/// Scans `[u8]` directly using SIMD `std.bytes.find_byte`, `std.num.parse_f64_bytes` (SIMD/SWAR
+/// + 128-bit Eisel-Lemire exact IEEE-754 parsing), and inline ASCII unsigned integer parsing.
+/// Zero string allocations occur inside the `<vertex>` and `<triangle>` hot loops, and
+/// [[scan_model_xml_summary]] executes with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+namespace threemf_cad
+
+// ---------------------------------------------------------------------------
+// Low-level ASCII / XML byte utilities
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+@inline(always)
+priv fn skip_ws(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = pos
+    while i < n && is_xml_ws(b[i]) {
+        i += 1u64
+    }
+    i
+}
+
+@inline
+priv fn trim_ws_slice(b: [u8]) -> [u8] {
+    let n: u64 = b.len()
+    let lo: u64 = 0u64
+    while lo < n && is_xml_ws(b[lo]) {
+        lo += 1u64
+    }
+    let hi: u64 = n
+    while hi > lo && is_xml_ws(b[hi - 1u64]) {
+        hi -= 1u64
+    }
+    b[lo..hi]
+}
+
+@inline
+priv fn strip_utf8_bom(xml: [u8]) -> u64 {
+    if xml.len() >= 3u64
+        && xml[0u64] == 0xEFu8
+        && xml[1u64] == 0xBBu8
+        && xml[2u64] == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+/// Returns the local name slice after any XML namespace prefix (`"m:basematerials"` -> `"basematerials"`).
+@inline
+priv fn local_name(name: [u8]) -> [u8] {
+    let n: u64 = name.len()
+    let colon: u64 = std.bytes.find_byte(name, 0u64, n, ':')
+    if colon < n {
+        name[colon + 1u64..n]
+    } else {
+        name
+    }
+}
+
+@inline
+priv fn is_name_delim(b: u8) -> bool {
+    is_xml_ws(b) || b == '>' || b == '/' || b == '=' || b == '<'
+}
+
+/// Inline fast ASCII unsigned decimal `u32` parser over `[u8]` (zero heap allocations).
+@inline
+priv fn parse_u32_bytes(raw: [u8], at: u64) -> u32 fails { ThreeMfError } {
+    let b: [u8] = trim_ws_slice(raw)
+    let n: u64 = b.len()
+    if n == 0u64 || n > 10u64 {
+        fail .InvalidInt { at }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c < '0' || c > '9' {
+            fail .InvalidInt { at: at + i }
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        i += 1u64
+    }
+    if acc > std.u32.MAX.to_u64() {
+        fail .InvalidInt { at }
+    }
+    acc.to_u32()
+}
+
+/// Exact finite IEEE-754 `f64` parser over `[u8]` using `std.num.parse_f64_bytes` (zero alloc).
+@inline
+priv fn parse_f64_xml(raw: [u8], at: u64) -> f64 fails { ThreeMfError } {
+    let b: [u8] = trim_ws_slice(raw)
+    if b.len() == 0u64 {
+        fail .InvalidFloat { at }
+    }
+    let val: f64 = try {
+        std.num.parse_f64_bytes(b)?
+    } catch {
+        _ => fail .InvalidFloat { at },
+    }
+    if !val.is_finite() {
+        fail .InvalidFloat { at }
+    }
+    val
+}
+
+/// Parses a 3MF `transform` attribute (`12` whitespace-separated finite `f64` values) with zero allocs.
+pub fn parse_transform_bytes(raw: [u8], at: u64) -> Transform3D fails { ThreeMfError } {
+    let vals: [f64; 12] = [0.0; 12]
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while count < 12u64 {
+        while i < n && is_xml_ws(raw[i]) {
+            i += 1u64
+        }
+        if i >= n {
+            fail .InvalidTransform { at: at + i }
+        }
+        let start: u64 = i
+        while i < n && !is_xml_ws(raw[i]) {
+            i += 1u64
+        }
+        let tok: [u8] = raw[start..i]
+        let v: f64 = try {
+            std.num.parse_f64_bytes(tok)?
+        } catch {
+            _ => fail .InvalidTransform { at: at + start },
+        }
+        if !v.is_finite() {
+            fail .InvalidTransform { at: at + start }
+        }
+        vals[count] = v
+        count += 1u64
+    }
+    while i < n && is_xml_ws(raw[i]) {
+        i += 1u64
+    }
+    if i != n {
+        fail .InvalidTransform { at: at + i }
+    }
+    Transform3D.from_array(vals)
+}
+
+/// Decodes XML text / attribute value slice into UTF-8 `str`, unescaping standard XML entities
+/// (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#ddd;`, `&#xhhh;`) when `&` is present.
+pub fn unescape_xml_to_str(raw: [u8], at: u64) -> str fails { ThreeMfError } {
+    let n: u64 = raw.len()
+    let amp: u64 = std.bytes.find_byte(raw, 0u64, n, '&')
+    if amp == n {
+        let s: str = try {
+            std.text.from_utf8_slice(raw)?
+        } catch {
+            _ => fail .InvalidUtf8,
+        }
+        return s
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let next_amp: u64 = std.bytes.find_byte(raw, i, n, '&')
+        if next_amp > i {
+            out.push_bytes(raw[i..next_amp])
+        }
+        if next_amp == n {
+            break
+        }
+        let semi: u64 = std.bytes.find_byte(raw, next_amp + 1u64, n, ';')
+        if semi == n {
+            fail .XmlMalformed { at: at + next_amp }
+        }
+        let ent: [u8] = raw[next_amp + 1u64..semi]
+        if std.bytes.eq(ent, "amp") {
+            out.push_byte('&')
+        } else if std.bytes.eq(ent, "lt") {
+            out.push_byte('<')
+        } else if std.bytes.eq(ent, "gt") {
+            out.push_byte('>')
+        } else if std.bytes.eq(ent, "quot") {
+            out.push_byte('"')
+        } else if std.bytes.eq(ent, "apos") {
+            out.push_byte('\'')
+        } else if ent.len() >= 2u64 && ent[0u64] == '#' {
+            let cp: u32 = parse_char_ref(ent[1u64..ent.len()], at + next_amp)?
+            let _ = out.push_scalar(cp)
+        } else {
+            fail .XmlMalformed { at: at + next_amp }
+        }
+        i = semi + 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        _ => fail .InvalidUtf8,
+    }
+}
+
+priv fn parse_char_ref(digits: [u8], at: u64) -> u32 fails { ThreeMfError } {
+    let n: u64 = digits.len()
+    if n == 0u64 {
+        fail .XmlMalformed { at }
+    }
+    let val: u64 = 0u64
+    if digits[0u64] == 'x' || digits[0u64] == 'X' {
+        if n < 2u64 || n > 7u64 {
+            fail .XmlMalformed { at }
+        }
+        let i: u64 = 1u64
+        while i < n {
+            let nib: u8 = hex_nibble(digits[i])
+            if nib >= 16u8 {
+                fail .XmlMalformed { at }
+            }
+            val = (val << 4u64) | nib.to_u64()
+            i += 1u64
+        }
+    } else {
+        if n > 7u64 {
+            fail .XmlMalformed { at }
+        }
+        let i: u64 = 0u64
+        while i < n {
+            let c: u8 = digits[i]
+            if c < '0' || c > '9' {
+                fail .XmlMalformed { at }
+            }
+            val = val * 10u64 + (c - '0').to_u64()
+            i += 1u64
+        }
+    }
+    if val == 0u64 || val > 0x10_FFFFu64 || (val >= 0xD800u64 && val <= 0xDFFFu64) {
+        fail .XmlMalformed { at }
+    }
+    val.to_u32()
+}
+
+/// Skips comments (`<!-- ... -->`) and processing instructions (`<? ... ?>`), rejecting `<!DOCTYPE`.
+priv fn skip_misc(xml: [u8], pos: u64) -> u64 fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let i: u64 = pos
+    loop {
+        i = skip_ws(xml, i)
+        if i + 1u64 >= n || xml[i] != '<' {
+            return i
+        }
+        let next: u8 = xml[i + 1u64]
+        if next == '?' {
+            let p: u64 = i + 2u64
+            let found: bool = false
+            while p + 1u64 < n {
+                let q: u64 = std.bytes.find_byte(xml, p, n, '?')
+                if q + 1u64 >= n {
+                    break
+                }
+                if xml[q + 1u64] == '>' {
+                    i = q + 2u64
+                    found = true
+                    break
+                }
+                p = q + 1u64
+            }
+            if !found {
+                fail .XmlMalformed { at: i }
+            }
+        } else if next == '!' {
+            if i + 3u64 < n && xml[i + 2u64] == '-' && xml[i + 3u64] == '-' {
+                let p: u64 = i + 4u64
+                let found: bool = false
+                while p + 2u64 < n {
+                    let d: u64 = std.bytes.find_byte(xml, p, n, '-')
+                    if d + 2u64 >= n {
+                        break
+                    }
+                    if xml[d + 1u64] == '-' && xml[d + 2u64] == '>' {
+                        i = d + 3u64
+                        found = true
+                        break
+                    }
+                    p = d + 1u64
+                }
+                if !found {
+                    fail .XmlMalformed { at: i }
+                }
+            } else {
+                // Reject <!DOCTYPE> / <!ENTITY> per 3MF Core Spec security rules
+                fail .XmlMalformed { at: i }
+            }
+        } else {
+            return i
+        }
+    }
+}
+
+/// Scans one XML attribute `(name_start, name_end, val_start, val_end, next_pos)` inside an open tag.
+@inline
+priv fn read_attr(xml: [u8], pos: u64) -> (u64, u64, u64, u64, u64) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let ns: u64 = skip_ws(xml, pos)
+    let ne: u64 = ns
+    while ne < n && !is_name_delim(xml[ne]) {
+        ne += 1u64
+    }
+    if ne == ns {
+        fail .XmlMalformed { at: ns }
+    }
+    let eq: u64 = skip_ws(xml, ne)
+    if eq >= n || xml[eq] != '=' {
+        fail .XmlMalformed { at: eq }
+    }
+    let qpos: u64 = skip_ws(xml, eq + 1u64)
+    if qpos >= n {
+        fail .XmlMalformed { at: qpos }
+    }
+    let q: u8 = xml[qpos]
+    if q != '"' && q != '\'' {
+        fail .XmlMalformed { at: qpos }
+    }
+    let vs: u64 = qpos + 1u64
+    let ve: u64 = std.bytes.find_byte(xml, vs, n, q)
+    if ve == n {
+        fail .XmlMalformed { at: qpos }
+    }
+    (ns, ne, vs, ve, ve + 1u64)
+}
+
+/// Scans from the end of a tag's name to either `/>` (returns `(next, true)`) or `>` (`(next, false)`),
+/// skipping all remaining attributes.
+priv fn skip_tag_rest(xml: [u8], pos: u64) -> (u64, bool) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let i: u64 = pos
+    loop {
+        i = skip_ws(xml, i)
+        if i >= n {
+            fail .XmlMalformed { at: i }
+        }
+        let c: u8 = xml[i]
+        if c == '>' {
+            return (i + 1u64, false)
+        }
+        if c == '/' {
+            if i + 1u64 >= n || xml[i + 1u64] != '>' {
+                fail .XmlMalformed { at: i }
+            }
+            return (i + 2u64, true)
+        }
+        let (_, _, _, _, next_i) = read_attr(xml, i)?
+        i = next_i
+    }
+}
+
+/// Reads an element open tag name (`<name`), returning `(name_start, name_end, after_name)`.
+@inline
+priv fn read_open_tag_name(xml: [u8], lt_pos: u64) -> (u64, u64, u64) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    if lt_pos >= n || xml[lt_pos] != '<' {
+        fail .XmlMalformed { at: lt_pos }
+    }
+    let ns: u64 = lt_pos + 1u64
+    let ne: u64 = ns
+    while ne < n && !is_name_delim(xml[ne]) {
+        ne += 1u64
+    }
+    if ne == ns {
+        fail .XmlMalformed { at: lt_pos }
+    }
+    (ns, ne, ne)
+}
+
+/// Reads a closing tag `</name>`, returning `(name_start, name_end, after_gt)`.
+@inline
+priv fn read_close_tag(xml: [u8], lt_pos: u64) -> (u64, u64, u64) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    if lt_pos + 2u64 >= n || xml[lt_pos] != '<' || xml[lt_pos + 1u64] != '/' {
+        fail .XmlMalformed { at: lt_pos }
+    }
+    let ns: u64 = lt_pos + 2u64
+    let ne: u64 = ns
+    while ne < n && !is_name_delim(xml[ne]) {
+        ne += 1u64
+    }
+    if ne == ns {
+        fail .XmlMalformed { at: lt_pos }
+    }
+    let gt: u64 = skip_ws(xml, ne)
+    if gt >= n || xml[gt] != '>' {
+        fail .XmlMalformed { at: gt }
+    }
+    (ns, ne, gt + 1u64)
+}
+
+/// Skips the body of an already-opened non-self-closing element until its matching close tag,
+/// enforcing `limits.max_xml_depth`. Zero heap allocations.
+priv fn skip_element_body(xml: [u8], pos: u64, start_depth: u32, limits: ThreeMfLimits) -> u64 fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let i: u64 = pos
+    let depth: u32 = start_depth
+    let rel_depth: u32 = 1u32
+    while rel_depth > 0u32 {
+        let lt: u64 = std.bytes.find_byte(xml, i, n, '<')
+        if lt == n || lt + 1u64 >= n {
+            fail .XmlMalformed { at: lt }
+        }
+        let c1: u8 = xml[lt + 1u64]
+        if c1 == '?' {
+            i = skip_misc(xml, lt)?
+        } else if c1 == '!' {
+            if lt + 8u64 < n && std.bytes.eq(xml[lt..lt + 9u64], "<![CDATA[") {
+                let p: u64 = lt + 9u64
+                let closed: bool = false
+                while p + 2u64 < n {
+                    let br: u64 = std.bytes.find_byte(xml, p, n, ']')
+                    if br + 2u64 >= n {
+                        break
+                    }
+                    if xml[br + 1u64] == ']' && xml[br + 2u64] == '>' {
+                        i = br + 3u64
+                        closed = true
+                        break
+                    }
+                    p = br + 1u64
+                }
+                if !closed {
+                    fail .XmlMalformed { at: lt }
+                }
+            } else {
+                i = skip_misc(xml, lt)?
+            }
+        } else if c1 == '/' {
+            let (_, _, next_i) = read_close_tag(xml, lt)?
+            rel_depth -= 1u32
+            depth -= 1u32
+            i = next_i
+        } else {
+            let (_, _, after_name) = read_open_tag_name(xml, lt)?
+            let (after_tag, self_closing) = skip_tag_rest(xml, after_name)?
+            if !self_closing {
+                depth += 1u32
+                if depth > limits.max_xml_depth {
+                    fail .XmlDepthExceeded { limit: limits.max_xml_depth }
+                }
+                rel_depth += 1u32
+            }
+            i = after_tag
+        }
+    }
+    i
+}
+
+/// Reads element text content up to `</expected_local>` (supports CDATA and XML entities).
+priv fn read_text_until_close(xml: [u8], pos: u64, expected_local: [u8]) -> (str, u64) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let lt: u64 = std.bytes.find_byte(xml, pos, n, '<')
+    if lt == n || lt + 1u64 >= n {
+        fail .XmlMalformed { at: lt }
+    }
+    // Fast path: plain text directly followed by close tag
+    if xml[lt + 1u64] == '/' {
+        let (cns, cne, next_i) = read_close_tag(xml, lt)?
+        if !std.bytes.eq(local_name(xml[cns..cne]), expected_local) {
+            fail .XmlMalformed { at: lt }
+        }
+        let text: str = unescape_xml_to_str(xml[pos..lt], pos)?
+        return (text, next_i)
+    }
+    // General path: text mixed with comments or CDATA
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = pos
+    loop {
+        let next_lt: u64 = std.bytes.find_byte(xml, i, n, '<')
+        if next_lt == n || next_lt + 1u64 >= n {
+            fail .XmlMalformed { at: next_lt }
+        }
+        if next_lt > i {
+            let part: str = unescape_xml_to_str(xml[i..next_lt], i)?
+            buf.push_str(part)
+        }
+        let c1: u8 = xml[next_lt + 1u64]
+        if c1 == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, next_lt)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), expected_local) {
+                fail .XmlMalformed { at: next_lt }
+            }
+            let s: str = try {
+                buf.to_str()?
+            } catch {
+                _ => fail .InvalidUtf8,
+            }
+            return (s, next_i)
+        } else if next_lt + 8u64 < n && std.bytes.eq(xml[next_lt..next_lt + 9u64], "<![CDATA[") {
+            let p: u64 = next_lt + 9u64
+            let closed: bool = false
+            while p + 2u64 < n {
+                let br: u64 = std.bytes.find_byte(xml, p, n, ']')
+                if br + 2u64 >= n {
+                    break
+                }
+                if xml[br + 1u64] == ']' && xml[br + 2u64] == '>' {
+                    buf.push_bytes(xml[next_lt + 9u64..br])
+                    i = br + 3u64
+                    closed = true
+                    break
+                }
+                p = br + 1u64
+            }
+            if !closed {
+                fail .XmlMalformed { at: next_lt }
+            }
+        } else if c1 == '!' || c1 == '?' {
+            i = skip_misc(xml, next_lt)?
+        } else {
+            fail .XmlMalformed { at: next_lt }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OPC XML Parsers: [Content_Types].xml & _rels/*.rels
+// ---------------------------------------------------------------------------
+
+/// Parses OPC `[Content_Types].xml` into a list of `Default` and `Override` mappings.
+pub fn parse_content_types_xml(xml: [u8], limits: ThreeMfLimits) -> Vec<OpcContentType> fails { ThreeMfError } {
+    let out: Vec<OpcContentType> = Vec.new<OpcContentType>()
+    let n: u64 = xml.len()
+    let i: u64 = skip_misc(xml, strip_utf8_bom(xml))?
+    if i >= n || xml[i] != '<' {
+        fail .XmlMalformed { at: i }
+    }
+    let (rns, rne, after_root) = read_open_tag_name(xml, i)?
+    if !std.bytes.eq(local_name(xml[rns..rne]), "Types") {
+        fail .XmlMalformed { at: i }
+    }
+    let (cur, self_closing) = skip_tag_rest(xml, after_root)?
+    if self_closing {
+        return out
+    }
+    i = cur
+    loop {
+        i = skip_misc(xml, i)?
+        if i >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        if i + 1u64 < n && xml[i + 1u64] == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "Types") {
+                fail .XmlMalformed { at: i }
+            }
+            let _ = next_i
+            break
+        }
+        let (ns, ne, p) = read_open_tag_name(xml, i)?
+        let lname: [u8] = local_name(xml[ns..ne])
+        let is_default: bool = std.bytes.eq(lname, "Default")
+        let is_override: bool = !is_default && std.bytes.eq(lname, "Override")
+        if is_default || is_override {
+            let key: str = ""
+            let ctype: str = ""
+            let closed: bool = false
+            loop {
+                p = skip_ws(xml, p)
+                if p >= n { fail .XmlMalformed { at: p } }
+                if xml[p] == '>' {
+                    p += 1u64
+                    break
+                }
+                if xml[p] == '/' {
+                    if p + 1u64 >= n || xml[p + 1u64] != '>' { fail .XmlMalformed { at: p } }
+                    p += 2u64
+                    closed = true
+                    break
+                }
+                let (ans, ane, avs, ave, np) = read_attr(xml, p)?
+                let aname: [u8] = xml[ans..ane]
+                if (is_default && std.bytes.eq(aname, "Extension"))
+                    || (is_override && std.bytes.eq(aname, "PartName"))
+                {
+                    key = unescape_xml_to_str(xml[avs..ave], avs)?
+                } else if std.bytes.eq(aname, "ContentType") {
+                    ctype = unescape_xml_to_str(xml[avs..ave], avs)?
+                }
+                p = np
+            }
+            if !closed {
+                p = skip_element_body(xml, p, 2u32, limits)?
+            }
+            if out.len() >= limits.max_entries {
+                fail .LimitExceeded { limit: limits.max_entries }
+            }
+            out.push(OpcContentType {
+                is_override,
+                key: move key,
+                content_type: move ctype,
+            })
+            i = p
+        } else {
+            let (after_tag, sc) = skip_tag_rest(xml, p)?
+            i = if sc { after_tag } else { skip_element_body(xml, after_tag, 2u32, limits)? }
+        }
+    }
+    out
+}
+
+/// Parses OPC `_rels/.rels` or part-level `.rels` XML into [[OpcRel]] entries.
+pub fn parse_rels_xml(xml: [u8], limits: ThreeMfLimits) -> Vec<OpcRel> fails { ThreeMfError } {
+    let out: Vec<OpcRel> = Vec.new<OpcRel>()
+    let n: u64 = xml.len()
+    let i: u64 = skip_misc(xml, strip_utf8_bom(xml))?
+    if i >= n || xml[i] != '<' {
+        fail .XmlMalformed { at: i }
+    }
+    let (rns, rne, after_root) = read_open_tag_name(xml, i)?
+    if !std.bytes.eq(local_name(xml[rns..rne]), "Relationships") {
+        fail .XmlMalformed { at: i }
+    }
+    let (cur, self_closing) = skip_tag_rest(xml, after_root)?
+    if self_closing {
+        return out
+    }
+    i = cur
+    loop {
+        i = skip_misc(xml, i)?
+        if i >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        if i + 1u64 < n && xml[i + 1u64] == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "Relationships") {
+                fail .XmlMalformed { at: i }
+            }
+            let _ = next_i
+            break
+        }
+        let (ns, ne, p) = read_open_tag_name(xml, i)?
+        if std.bytes.eq(local_name(xml[ns..ne]), "Relationship") {
+            let rel_id: str = ""
+            let rel_type: str = ""
+            let target: str = ""
+            let closed: bool = false
+            loop {
+                p = skip_ws(xml, p)
+                if p >= n { fail .XmlMalformed { at: p } }
+                if xml[p] == '>' {
+                    p += 1u64
+                    break
+                }
+                if xml[p] == '/' {
+                    if p + 1u64 >= n || xml[p + 1u64] != '>' { fail .XmlMalformed { at: p } }
+                    p += 2u64
+                    closed = true
+                    break
+                }
+                let (ans, ane, avs, ave, np) = read_attr(xml, p)?
+                let aname: [u8] = xml[ans..ane]
+                if std.bytes.eq(aname, "Id") {
+                    rel_id = unescape_xml_to_str(xml[avs..ave], avs)?
+                } else if std.bytes.eq(aname, "Type") {
+                    rel_type = unescape_xml_to_str(xml[avs..ave], avs)?
+                } else if std.bytes.eq(aname, "Target") {
+                    target = unescape_xml_to_str(xml[avs..ave], avs)?
+                }
+                p = np
+            }
+            if !closed {
+                p = skip_element_body(xml, p, 2u32, limits)?
+            }
+            if out.len() >= limits.max_entries {
+                fail .LimitExceeded { limit: limits.max_entries }
+            }
+            out.push(OpcRel {
+                id: move rel_id,
+                rel_type: move rel_type,
+                target: move target,
+            })
+            i = p
+        } else {
+            let (after_tag, sc) = skip_tag_rest(xml, p)?
+            i = if sc { after_tag } else { skip_element_body(xml, after_tag, 2u32, limits)? }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Specialized Streaming 3MF Model XML Parser (Full Owned Model)
+// ---------------------------------------------------------------------------
+
+priv fn parse_metadata_element(
+    xml: [u8],
+    after_name: u64,
+    tag_local: [u8],
+) -> (MetadataEntry, u64) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let p: u64 = after_name
+    let m_name: str = ""
+    let has_name: bool = false
+    let preserve: bool = false
+    let m_type: Option<str> = .None
+    let self_closing: bool = false
+
+    loop {
+        p = skip_ws(xml, p)
+        if p >= n { fail .XmlMalformed { at: p } }
+        if xml[p] == '>' {
+            p += 1u64
+            break
+        }
+        if xml[p] == '/' {
+            if p + 1u64 >= n || xml[p + 1u64] != '>' { fail .XmlMalformed { at: p } }
+            p += 2u64
+            self_closing = true
+            break
+        }
+        let (ans, ane, avs, ave, np) = read_attr(xml, p)?
+        let aname: [u8] = xml[ans..ane]
+        if std.bytes.eq(aname, "name") {
+            m_name = unescape_xml_to_str(xml[avs..ave], avs)?
+            has_name = true
+        } else if std.bytes.eq(aname, "preserve") {
+            let pv: [u8] = trim_ws_slice(xml[avs..ave])
+            preserve = std.bytes.eq(pv, "1") || std.bytes.eq(pv, "true")
+        } else if std.bytes.eq(aname, "type") {
+            m_type = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+        }
+        p = np
+    }
+    if !has_name {
+        fail .MissingAttribute { at: after_name }
+    }
+    let val: str = if self_closing {
+        ""
+    } else {
+        let (v, next_p) = read_text_until_close(xml, p, tag_local)?
+        p = next_p
+        v
+    }
+    (
+        MetadataEntry {
+            name: move m_name,
+            value: move val,
+            preserve,
+            meta_type: move m_type,
+        },
+        p,
+    )
+}
+
+priv fn parse_metadata_group(
+    xml: [u8],
+    pos: u64,
+    limits: ThreeMfLimits,
+    mut out: Vec<MetadataEntry>,
+) -> u64 fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let i: u64 = pos
+    loop {
+        i = skip_misc(xml, i)?
+        if i >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        if i + 1u64 < n && xml[i + 1u64] == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "metadatagroup") {
+                fail .XmlMalformed { at: i }
+            }
+            return next_i
+        }
+        let (ns, ne, p) = read_open_tag_name(xml, i)?
+        let lname: [u8] = local_name(xml[ns..ne])
+        if std.bytes.eq(lname, "metadata") {
+            if out.len() >= limits.max_metadata {
+                fail .LimitExceeded { limit: limits.max_metadata }
+            }
+            let (entry, next_p) = parse_metadata_element(xml, p, lname)?
+            out.push(move entry)
+            i = next_p
+        } else {
+            let (after_tag, sc) = skip_tag_rest(xml, p)?
+            i = if sc { after_tag } else { skip_element_body(xml, after_tag, 4u32, limits)? }
+        }
+    }
+}
+
+priv fn parse_basematerials_group(
+    xml: [u8],
+    after_name: u64,
+    limits: ThreeMfLimits,
+    mut total_materials: u64,
+) -> (BaseMaterialsGroup, u64) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let p: u64 = after_name
+    let id: u32 = 0u32
+    let has_id: bool = false
+    let self_closing: bool = false
+
+    loop {
+        p = skip_ws(xml, p)
+        if p >= n { fail .XmlMalformed { at: p } }
+        if xml[p] == '>' {
+            p += 1u64
+            break
+        }
+        if xml[p] == '/' {
+            if p + 1u64 >= n || xml[p + 1u64] != '>' { fail .XmlMalformed { at: p } }
+            p += 2u64
+            self_closing = true
+            break
+        }
+        let (ans, ane, avs, ave, np) = read_attr(xml, p)?
+        if std.bytes.eq(xml[ans..ane], "id") {
+            id = parse_u32_bytes(xml[avs..ave], avs)?
+            has_id = true
+        }
+        p = np
+    }
+    if !has_id {
+        fail .MissingAttribute { at: after_name }
+    }
+    let mats: Vec<BaseMaterial> = Vec.new<BaseMaterial>()
+    if self_closing {
+        return (BaseMaterialsGroup { id, materials: move mats }, p)
+    }
+
+    let i: u64 = p
+    loop {
+        i = skip_misc(xml, i)?
+        if i >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        if i + 1u64 < n && xml[i + 1u64] == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "basematerials") {
+                fail .XmlMalformed { at: i }
+            }
+            return (BaseMaterialsGroup { id, materials: move mats }, next_i)
+        }
+        let (ns, ne, ap) = read_open_tag_name(xml, i)?
+        let lname: [u8] = local_name(xml[ns..ne])
+        if std.bytes.eq(lname, "base") {
+            let m_name: str = ""
+            let color_str: str = ""
+            let rgba: ColorRgba = ColorRgba { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+            let has_name: bool = false
+            let has_color: bool = false
+            let sc: bool = false
+            loop {
+                ap = skip_ws(xml, ap)
+                if ap >= n { fail .XmlMalformed { at: ap } }
+                if xml[ap] == '>' {
+                    ap += 1u64
+                    break
+                }
+                if xml[ap] == '/' {
+                    if ap + 1u64 >= n || xml[ap + 1u64] != '>' { fail .XmlMalformed { at: ap } }
+                    ap += 2u64
+                    sc = true
+                    break
+                }
+                let (ans, ane, avs, ave, np) = read_attr(xml, ap)?
+                let aname: [u8] = xml[ans..ane]
+                if std.bytes.eq(aname, "name") {
+                    m_name = unescape_xml_to_str(xml[avs..ave], avs)?
+                    has_name = true
+                } else if std.bytes.eq(aname, "displaycolor") {
+                    let cs: [u8] = trim_ws_slice(xml[avs..ave])
+                    rgba = ColorRgba.parse_bytes(cs, avs)?
+                    color_str = unescape_xml_to_str(cs, avs)?
+                    has_color = true
+                }
+                ap = np
+            }
+            if !sc {
+                ap = skip_element_body(xml, ap, 4u32, limits)?
+            }
+            if !has_name || !has_color {
+                fail .MissingAttribute { at: i }
+            }
+            if total_materials >= limits.max_materials {
+                fail .LimitExceeded { limit: limits.max_materials }
+            }
+            total_materials += 1u64
+            mats.push(BaseMaterial {
+                name: move m_name,
+                display_color: move color_str,
+                rgba,
+            })
+            i = ap
+        } else {
+            let (after_tag, sc) = skip_tag_rest(xml, ap)?
+            i = if sc { after_tag } else { skip_element_body(xml, after_tag, 4u32, limits)? }
+        }
+    }
+}
+
+/// Hot-loop `<vertices>` parser: zero string allocations, direct `[u8]` attribute parsing,
+/// SIMD quote scan, and Eisel-Lemire `std.num.parse_f64_bytes`.
+priv fn parse_vertices_block(
+    xml: [u8],
+    pos: u64,
+    limits: ThreeMfLimits,
+    mut total_vertices: u64,
+) -> (Vec<Vertex>, u64) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let rem_budget: u64 = limits.max_vertices - total_vertices
+    let est_raw: u64 = if n > pos { (n - pos) / 48u64 } else { 0u64 }
+    let est_clamped: u64 = std.num.min<u64>(std.num.min<u64>(est_raw, 16_384u64), rem_budget)
+    let verts: Vec<Vertex> = Vec.with_capacity<Vertex>(if est_clamped > 8u64 { est_clamped } else { 8u64 })
+
+    let i: u64 = pos
+    loop {
+        while i < n && is_xml_ws(xml[i]) {
+            i += 1u64
+        }
+        if i + 1u64 >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        let c1: u8 = xml[i + 1u64]
+        if c1 == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "vertices") {
+                fail .XmlMalformed { at: i }
+            }
+            return (verts, next_i)
+        }
+        if c1 == '!' || c1 == '?' {
+            i = skip_misc(xml, i)?
+            continue
+        }
+
+        // Fast-path match `<vertex`
+        let p: u64 = 0u64
+        let is_vertex: bool = false
+        if i + 7u64 < n
+            && xml[i + 1u64] == 'v'
+            && xml[i + 2u64] == 'e'
+            && xml[i + 3u64] == 'r'
+            && xml[i + 4u64] == 't'
+            && xml[i + 5u64] == 'e'
+            && xml[i + 6u64] == 'x'
+            && is_name_delim(xml[i + 7u64])
+        {
+            is_vertex = true
+            p = i + 7u64
+        } else {
+            let (ns, ne, after_name) = read_open_tag_name(xml, i)?
+            if std.bytes.eq(local_name(xml[ns..ne]), "vertex") {
+                is_vertex = true
+                p = after_name
+            } else {
+                let (after_tag, sc) = skip_tag_rest(xml, after_name)?
+                i = if sc { after_tag } else { skip_element_body(xml, after_tag, 5u32, limits)? }
+                continue
+            }
+        }
+
+        if is_vertex {
+            let x: f64 = 0.0
+            let y: f64 = 0.0
+            let z: f64 = 0.0
+            let mask: u8 = 0u8
+            let sc: bool = false
+            loop {
+                while p < n && is_xml_ws(xml[p]) {
+                    p += 1u64
+                }
+                if p >= n { fail .XmlMalformed { at: p } }
+                let ch: u8 = xml[p]
+                if ch == '/' {
+                    if p + 1u64 >= n || xml[p + 1u64] != '>' { fail .XmlMalformed { at: p } }
+                    p += 2u64
+                    sc = true
+                    break
+                }
+                if ch == '>' {
+                    p += 1u64
+                    break
+                }
+                let (ans, ane, avs, ave, np) = read_attr(xml, p)?
+                if ane - ans == 1u64 {
+                    let k: u8 = xml[ans]
+                    if k == 'x' {
+                        x = parse_f64_xml(xml[avs..ave], avs)?
+                        mask = mask | 1u8
+                    } else if k == 'y' {
+                        y = parse_f64_xml(xml[avs..ave], avs)?
+                        mask = mask | 2u8
+                    } else if k == 'z' {
+                        z = parse_f64_xml(xml[avs..ave], avs)?
+                        mask = mask | 4u8
+                    }
+                }
+                p = np
+            }
+            if !sc {
+                p = skip_element_body(xml, p, 6u32, limits)?
+            }
+            if mask != 7u8 {
+                fail .MissingAttribute { at: i }
+            }
+            if total_vertices >= limits.max_vertices {
+                fail .LimitExceeded { limit: limits.max_vertices }
+            }
+            total_vertices += 1u64
+            verts.push(Vertex { x, y, z })
+            i = p
+        }
+    }
+}
+
+/// Hot-loop `<triangles>` parser: zero string allocations, direct `[u8]` attribute parsing,
+/// SIMD quote scan, and inline ASCII `u32` decoding.
+priv fn parse_triangles_block(
+    xml: [u8],
+    pos: u64,
+    limits: ThreeMfLimits,
+    mut total_triangles: u64,
+) -> (Vec<Triangle>, u64) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let rem_budget: u64 = limits.max_triangles - total_triangles
+    let est_raw: u64 = if n > pos { (n - pos) / 40u64 } else { 0u64 }
+    let est_clamped: u64 = std.num.min<u64>(std.num.min<u64>(est_raw, 32_768u64), rem_budget)
+    let tris: Vec<Triangle> = Vec.with_capacity<Triangle>(if est_clamped > 8u64 { est_clamped } else { 8u64 })
+
+    let i: u64 = pos
+    loop {
+        while i < n && is_xml_ws(xml[i]) {
+            i += 1u64
+        }
+        if i + 1u64 >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        let c1: u8 = xml[i + 1u64]
+        if c1 == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "triangles") {
+                fail .XmlMalformed { at: i }
+            }
+            return (tris, next_i)
+        }
+        if c1 == '!' || c1 == '?' {
+            i = skip_misc(xml, i)?
+            continue
+        }
+
+        // Fast-path match `<triangle`
+        let p: u64 = 0u64
+        let is_tri: bool = false
+        if i + 9u64 < n
+            && xml[i + 1u64] == 't'
+            && xml[i + 2u64] == 'r'
+            && xml[i + 3u64] == 'i'
+            && xml[i + 4u64] == 'a'
+            && xml[i + 5u64] == 'n'
+            && xml[i + 6u64] == 'g'
+            && xml[i + 7u64] == 'l'
+            && xml[i + 8u64] == 'e'
+            && is_name_delim(xml[i + 9u64])
+        {
+            is_tri = true
+            p = i + 9u64
+        } else {
+            let (ns, ne, after_name) = read_open_tag_name(xml, i)?
+            if std.bytes.eq(local_name(xml[ns..ne]), "triangle") {
+                is_tri = true
+                p = after_name
+            } else {
+                let (after_tag, sc) = skip_tag_rest(xml, after_name)?
+                i = if sc { after_tag } else { skip_element_body(xml, after_tag, 5u32, limits)? }
+                continue
+            }
+        }
+
+        if is_tri {
+            let v1: u32 = 0u32
+            let v2: u32 = 0u32
+            let v3: u32 = 0u32
+            let mask: u8 = 0u8
+            let pid: Option<u32> = .None
+            let p1: Option<u32> = .None
+            let p2: Option<u32> = .None
+            let p3: Option<u32> = .None
+            let sc: bool = false
+            loop {
+                while p < n && is_xml_ws(xml[p]) {
+                    p += 1u64
+                }
+                if p >= n { fail .XmlMalformed { at: p } }
+                let ch: u8 = xml[p]
+                if ch == '/' {
+                    if p + 1u64 >= n || xml[p + 1u64] != '>' { fail .XmlMalformed { at: p } }
+                    p += 2u64
+                    sc = true
+                    break
+                }
+                if ch == '>' {
+                    p += 1u64
+                    break
+                }
+                let (ans, ane, avs, ave, np) = read_attr(xml, p)?
+                let alen: u64 = ane - ans
+                if alen == 2u64 {
+                    let a0: u8 = xml[ans]
+                    let a1: u8 = xml[ans + 1u64]
+                    if a0 == 'v' {
+                        if a1 == '1' {
+                            v1 = parse_u32_bytes(xml[avs..ave], avs)?
+                            mask = mask | 1u8
+                        } else if a1 == '2' {
+                            v2 = parse_u32_bytes(xml[avs..ave], avs)?
+                            mask = mask | 2u8
+                        } else if a1 == '3' {
+                            v3 = parse_u32_bytes(xml[avs..ave], avs)?
+                            mask = mask | 4u8
+                        }
+                    } else if a0 == 'p' {
+                        if a1 == '1' {
+                            p1 = .Some(parse_u32_bytes(xml[avs..ave], avs)?)
+                        } else if a1 == '2' {
+                            p2 = .Some(parse_u32_bytes(xml[avs..ave], avs)?)
+                        } else if a1 == '3' {
+                            p3 = .Some(parse_u32_bytes(xml[avs..ave], avs)?)
+                        }
+                    }
+                } else if alen == 3u64
+                    && xml[ans] == 'p'
+                    && xml[ans + 1u64] == 'i'
+                    && xml[ans + 2u64] == 'd'
+                {
+                    pid = .Some(parse_u32_bytes(xml[avs..ave], avs)?)
+                }
+                p = np
+            }
+            if !sc {
+                p = skip_element_body(xml, p, 6u32, limits)?
+            }
+            if mask != 7u8 {
+                fail .MissingAttribute { at: i }
+            }
+            if total_triangles >= limits.max_triangles {
+                fail .LimitExceeded { limit: limits.max_triangles }
+            }
+            total_triangles += 1u64
+            tris.push(Triangle { v1, v2, v3, pid, p1, p2, p3 })
+            i = p
+        }
+    }
+}
+
+priv fn parse_mesh_element(
+    xml: [u8],
+    pos: u64,
+    limits: ThreeMfLimits,
+    mut total_vertices: u64,
+    mut total_triangles: u64,
+) -> (Mesh, u64) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let mesh: Mesh = Mesh.new()
+    let i: u64 = pos
+    loop {
+        i = skip_misc(xml, i)?
+        if i >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        if i + 1u64 < n && xml[i + 1u64] == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "mesh") {
+                fail .XmlMalformed { at: i }
+            }
+            return (mesh, next_i)
+        }
+        let (ns, ne, after_name) = read_open_tag_name(xml, i)?
+        let lname: [u8] = local_name(xml[ns..ne])
+        let (after_tag, sc) = skip_tag_rest(xml, after_name)?
+        if std.bytes.eq(lname, "vertices") {
+            if !sc {
+                let (vs, next_i) = parse_vertices_block(xml, after_tag, limits, mut total_vertices)?
+                mesh.vertices = move vs
+                i = next_i
+            } else {
+                i = after_tag
+            }
+        } else if std.bytes.eq(lname, "triangles") {
+            if !sc {
+                let (ts, next_i) = parse_triangles_block(xml, after_tag, limits, mut total_triangles)?
+                mesh.triangles = move ts
+                i = next_i
+            } else {
+                i = after_tag
+            }
+        } else {
+            i = if sc { after_tag } else { skip_element_body(xml, after_tag, 4u32, limits)? }
+        }
+    }
+}
+
+priv fn parse_components_element(
+    xml: [u8],
+    pos: u64,
+    limits: ThreeMfLimits,
+    mut total_components: u64,
+) -> (Vec<Component>, u64) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let comps: Vec<Component> = Vec.new<Component>()
+    let i: u64 = pos
+    loop {
+        i = skip_misc(xml, i)?
+        if i >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        if i + 1u64 < n && xml[i + 1u64] == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "components") {
+                fail .XmlMalformed { at: i }
+            }
+            return (comps, next_i)
+        }
+        let (ns, ne, ap) = read_open_tag_name(xml, i)?
+        let lname: [u8] = local_name(xml[ns..ne])
+        if std.bytes.eq(lname, "component") {
+            let obj_id: u32 = 0u32
+            let has_id: bool = false
+            let transform: Option<Transform3D> = .None
+            let path: Option<str> = .None
+            let uuid: Option<str> = .None
+            let sc: bool = false
+            loop {
+                ap = skip_ws(xml, ap)
+                if ap >= n { fail .XmlMalformed { at: ap } }
+                if xml[ap] == '>' {
+                    ap += 1u64
+                    break
+                }
+                if xml[ap] == '/' {
+                    if ap + 1u64 >= n || xml[ap + 1u64] != '>' { fail .XmlMalformed { at: ap } }
+                    ap += 2u64
+                    sc = true
+                    break
+                }
+                let (ans, ane, avs, ave, np) = read_attr(xml, ap)?
+                let aname: [u8] = xml[ans..ane]
+                let alocal: [u8] = local_name(aname)
+                if std.bytes.eq(aname, "objectid") {
+                    obj_id = parse_u32_bytes(xml[avs..ave], avs)?
+                    has_id = true
+                } else if std.bytes.eq(aname, "transform") {
+                    transform = .Some(parse_transform_bytes(xml[avs..ave], avs)?)
+                } else if std.bytes.eq(alocal, "path") {
+                    path = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+                } else if std.bytes.eq(alocal, "UUID") {
+                    uuid = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+                }
+                ap = np
+            }
+            if !sc {
+                ap = skip_element_body(xml, ap, 5u32, limits)?
+            }
+            if !has_id {
+                fail .MissingAttribute { at: i }
+            }
+            if total_components >= limits.max_components {
+                fail .LimitExceeded { limit: limits.max_components }
+            }
+            total_components += 1u64
+            comps.push(Component {
+                object_id: obj_id,
+                transform,
+                path: move path,
+                uuid: move uuid,
+            })
+            i = ap
+        } else {
+            let (after_tag, sc) = skip_tag_rest(xml, ap)?
+            i = if sc { after_tag } else { skip_element_body(xml, after_tag, 4u32, limits)? }
+        }
+    }
+}
+
+priv fn parse_object_element(
+    xml: [u8],
+    after_name: u64,
+    limits: ThreeMfLimits,
+    mut total_vertices: u64,
+    mut total_triangles: u64,
+    mut total_components: u64,
+) -> (Object, u64) fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let p: u64 = after_name
+    let id: u32 = 0u32
+    let has_id: bool = false
+    let obj_type: ObjectType = .Model
+    let name: Option<str> = .None
+    let part_number: Option<str> = .None
+    let pid: Option<u32> = .None
+    let pindex: Option<u32> = .None
+    let uuid: Option<str> = .None
+    let sc: bool = false
+
+    loop {
+        p = skip_ws(xml, p)
+        if p >= n { fail .XmlMalformed { at: p } }
+        if xml[p] == '>' {
+            p += 1u64
+            break
+        }
+        if xml[p] == '/' {
+            if p + 1u64 >= n || xml[p + 1u64] != '>' { fail .XmlMalformed { at: p } }
+            p += 2u64
+            sc = true
+            break
+        }
+        let (ans, ane, avs, ave, np) = read_attr(xml, p)?
+        let aname: [u8] = xml[ans..ane]
+        if std.bytes.eq(aname, "id") {
+            id = parse_u32_bytes(xml[avs..ave], avs)?
+            has_id = true
+        } else if std.bytes.eq(aname, "type") {
+            obj_type = ObjectType.from_bytes(trim_ws_slice(xml[avs..ave]), avs)?
+        } else if std.bytes.eq(aname, "name") {
+            name = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+        } else if std.bytes.eq(aname, "partnumber") {
+            part_number = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+        } else if std.bytes.eq(aname, "pid") {
+            pid = .Some(parse_u32_bytes(xml[avs..ave], avs)?)
+        } else if std.bytes.eq(aname, "pindex") {
+            pindex = .Some(parse_u32_bytes(xml[avs..ave], avs)?)
+        } else if std.bytes.eq(local_name(aname), "UUID") {
+            uuid = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+        }
+        p = np
+    }
+    if !has_id {
+        fail .MissingAttribute { at: after_name }
+    }
+
+    let obj: Object = Object {
+        id,
+        object_type: obj_type,
+        name: move name,
+        part_number: move part_number,
+        pid,
+        pindex,
+        uuid: move uuid,
+    }
+    if sc {
+        return (obj, p)
+    }
+
+    let i: u64 = p
+    loop {
+        i = skip_misc(xml, i)?
+        if i >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        if i + 1u64 < n && xml[i + 1u64] == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "object") {
+                fail .XmlMalformed { at: i }
+            }
+            return (obj, next_i)
+        }
+        let (ns, ne, after_child) = read_open_tag_name(xml, i)?
+        let lname: [u8] = local_name(xml[ns..ne])
+        let (after_tag, child_sc) = skip_tag_rest(xml, after_child)?
+        if std.bytes.eq(lname, "mesh") {
+            if child_sc {
+                obj.mesh = .Some(Mesh.new())
+                i = after_tag
+            } else {
+                let (m, next_i) = parse_mesh_element(
+                    xml,
+                    after_tag,
+                    limits,
+                    mut total_vertices,
+                    mut total_triangles,
+                )?
+                obj.mesh = .Some(move m)
+                i = next_i
+            }
+        } else if std.bytes.eq(lname, "components") {
+            if child_sc {
+                i = after_tag
+            } else {
+                let (cs, next_i) = parse_components_element(
+                    xml,
+                    after_tag,
+                    limits,
+                    mut total_components,
+                )?
+                obj.components = move cs
+                i = next_i
+            }
+        } else if std.bytes.eq(lname, "metadatagroup") {
+            i = if child_sc {
+                after_tag
+            } else {
+                parse_metadata_group(xml, after_tag, limits, mut obj.metadata)?
+            }
+        } else {
+            i = if child_sc { after_tag } else { skip_element_body(xml, after_tag, 3u32, limits)? }
+        }
+    }
+}
+
+priv fn parse_resources_element(
+    xml: [u8],
+    pos: u64,
+    limits: ThreeMfLimits,
+    mut model: Model,
+    mut total_materials: u64,
+    mut total_vertices: u64,
+    mut total_triangles: u64,
+    mut total_components: u64,
+) -> u64 fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let i: u64 = pos
+    loop {
+        i = skip_misc(xml, i)?
+        if i >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        if i + 1u64 < n && xml[i + 1u64] == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "resources") {
+                fail .XmlMalformed { at: i }
+            }
+            return next_i
+        }
+        let (ns, ne, after_name) = read_open_tag_name(xml, i)?
+        let lname: [u8] = local_name(xml[ns..ne])
+        if std.bytes.eq(lname, "object") {
+            if model.objects.len() >= limits.max_objects {
+                fail .LimitExceeded { limit: limits.max_objects }
+            }
+            let (obj, next_i) = parse_object_element(
+                xml,
+                after_name,
+                limits,
+                mut total_vertices,
+                mut total_triangles,
+                mut total_components,
+            )?
+            model.objects.push(move obj)
+            i = next_i
+        } else if std.bytes.eq(lname, "basematerials") {
+            let (grp, next_i) = parse_basematerials_group(
+                xml,
+                after_name,
+                limits,
+                mut total_materials,
+            )?
+            model.base_materials.push(move grp)
+            i = next_i
+        } else {
+            let (after_tag, sc) = skip_tag_rest(xml, after_name)?
+            i = if sc { after_tag } else { skip_element_body(xml, after_tag, 2u32, limits)? }
+        }
+    }
+}
+
+priv fn parse_build_element(
+    xml: [u8],
+    after_name: u64,
+    limits: ThreeMfLimits,
+    mut model: Model,
+) -> u64 fails { ThreeMfError } {
+    let n: u64 = xml.len()
+    let p: u64 = after_name
+    let sc: bool = false
+    loop {
+        p = skip_ws(xml, p)
+        if p >= n { fail .XmlMalformed { at: p } }
+        if xml[p] == '>' {
+            p += 1u64
+            break
+        }
+        if xml[p] == '/' {
+            if p + 1u64 >= n || xml[p + 1u64] != '>' { fail .XmlMalformed { at: p } }
+            p += 2u64
+            sc = true
+            break
+        }
+        let (ans, ane, avs, ave, np) = read_attr(xml, p)?
+        if std.bytes.eq(local_name(xml[ans..ane]), "UUID") {
+            model.build_uuid = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+        }
+        p = np
+    }
+    if sc {
+        return p
+    }
+    let i: u64 = p
+    loop {
+        i = skip_misc(xml, i)?
+        if i >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        if i + 1u64 < n && xml[i + 1u64] == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "build") {
+                fail .XmlMalformed { at: i }
+            }
+            return next_i
+        }
+        let (ns, ne, ap) = read_open_tag_name(xml, i)?
+        let lname: [u8] = local_name(xml[ns..ne])
+        if std.bytes.eq(lname, "item") {
+            let obj_id: u32 = 0u32
+            let has_id: bool = false
+            let transform: Option<Transform3D> = .None
+            let part_number: Option<str> = .None
+            let uuid: Option<str> = .None
+            let item_sc: bool = false
+            loop {
+                ap = skip_ws(xml, ap)
+                if ap >= n { fail .XmlMalformed { at: ap } }
+                if xml[ap] == '>' {
+                    ap += 1u64
+                    break
+                }
+                if xml[ap] == '/' {
+                    if ap + 1u64 >= n || xml[ap + 1u64] != '>' { fail .XmlMalformed { at: ap } }
+                    ap += 2u64
+                    item_sc = true
+                    break
+                }
+                let (ans, ane, avs, ave, np) = read_attr(xml, ap)?
+                let aname: [u8] = xml[ans..ane]
+                if std.bytes.eq(aname, "objectid") {
+                    obj_id = parse_u32_bytes(xml[avs..ave], avs)?
+                    has_id = true
+                } else if std.bytes.eq(aname, "transform") {
+                    transform = .Some(parse_transform_bytes(xml[avs..ave], avs)?)
+                } else if std.bytes.eq(aname, "partnumber") {
+                    part_number = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+                } else if std.bytes.eq(local_name(aname), "UUID") {
+                    uuid = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+                }
+                ap = np
+            }
+            if !has_id {
+                fail .MissingAttribute { at: i }
+            }
+            let item_meta: Vec<MetadataEntry> = Vec.new<MetadataEntry>()
+            if !item_sc {
+                let ci: u64 = ap
+                loop {
+                    ci = skip_misc(xml, ci)?
+                    if ci >= n || xml[ci] != '<' { fail .XmlMalformed { at: ci } }
+                    if ci + 1u64 < n && xml[ci + 1u64] == '/' {
+                        let (cns, cne, next_ci) = read_close_tag(xml, ci)?
+                        if !std.bytes.eq(local_name(xml[cns..cne]), "item") {
+                            fail .XmlMalformed { at: ci }
+                        }
+                        ap = next_ci
+                        break
+                    }
+                    let (cns, cne, cap) = read_open_tag_name(xml, ci)?
+                    let clname: [u8] = local_name(xml[cns..cne])
+                    let (after_ctag, csc) = skip_tag_rest(xml, cap)?
+                    if std.bytes.eq(clname, "metadatagroup") && !csc {
+                        ci = parse_metadata_group(xml, after_ctag, limits, mut item_meta)?
+                    } else {
+                        ci = if csc { after_ctag } else { skip_element_body(xml, after_ctag, 3u32, limits)? }
+                    }
+                }
+            }
+            if model.build_items.len() >= limits.max_build_items {
+                fail .LimitExceeded { limit: limits.max_build_items }
+            }
+            model.build_items.push(BuildItem {
+                object_id: obj_id,
+                transform,
+                part_number: move part_number,
+                uuid: move uuid,
+                metadata: move item_meta,
+            })
+            i = ap
+        } else {
+            let (after_tag, child_sc) = skip_tag_rest(xml, ap)?
+            i = if child_sc { after_tag } else { skip_element_body(xml, after_tag, 2u32, limits)? }
+        }
+    }
+}
+
+/// Parses a complete 3MF `.model` XML document over `[u8]` into a [[Model]].
+pub fn parse_model_xml(xml: [u8], limits: ThreeMfLimits) -> Model fails { ThreeMfError } {
+    if xml.len() > limits.max_uncompressed_bytes {
+        fail .ZipUncompressedTooLarge {
+            size: xml.len(),
+            limit: limits.max_uncompressed_bytes,
+        }
+    }
+    let n: u64 = xml.len()
+    let i: u64 = skip_misc(xml, strip_utf8_bom(xml))?
+    if i >= n || xml[i] != '<' {
+        fail .MissingModelRoot
+    }
+    let (rns, rne, p) = read_open_tag_name(xml, i)?
+    if !std.bytes.eq(local_name(xml[rns..rne]), "model") {
+        fail .MissingModelRoot
+    }
+
+    let model: Model = Model.new()
+    let sc: bool = false
+    loop {
+        p = skip_ws(xml, p)
+        if p >= n { fail .XmlMalformed { at: p } }
+        if xml[p] == '>' {
+            p += 1u64
+            break
+        }
+        if xml[p] == '/' {
+            if p + 1u64 >= n || xml[p + 1u64] != '>' { fail .XmlMalformed { at: p } }
+            p += 2u64
+            sc = true
+            break
+        }
+        let (ans, ane, avs, ave, np) = read_attr(xml, p)?
+        let aname: [u8] = xml[ans..ane]
+        if std.bytes.eq(aname, "unit") {
+            model.unit = Unit.from_bytes(trim_ws_slice(xml[avs..ave]), avs)?
+        } else if std.bytes.eq(aname, "xml:lang") {
+            model.xml_lang = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+        } else if std.bytes.eq(aname, "xmlns") {
+            model.xmlns = unescape_xml_to_str(xml[avs..ave], avs)?
+        } else if std.bytes.eq(aname, "xmlns:m") {
+            model.xmlns_m = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+        } else if std.bytes.eq(aname, "xmlns:p") {
+            model.xmlns_p = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+        } else if std.bytes.eq(aname, "requiredextensions") {
+            model.required_extensions = .Some(unescape_xml_to_str(xml[avs..ave], avs)?)
+        }
+        p = np
+    }
+    if sc {
+        return model
+    }
+
+    let total_materials: u64 = 0u64
+    let total_vertices: u64 = 0u64
+    let total_triangles: u64 = 0u64
+    let total_components: u64 = 0u64
+
+    i = p
+    loop {
+        i = skip_misc(xml, i)?
+        if i >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        if i + 1u64 < n && xml[i + 1u64] == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            if !std.bytes.eq(local_name(xml[cns..cne]), "model") {
+                fail .XmlMalformed { at: i }
+            }
+            let _ = next_i
+            return model
+        }
+        let (ns, ne, after_name) = read_open_tag_name(xml, i)?
+        let lname: [u8] = local_name(xml[ns..ne])
+        if std.bytes.eq(lname, "metadata") {
+            if model.metadata.len() >= limits.max_metadata {
+                fail .LimitExceeded { limit: limits.max_metadata }
+            }
+            let (entry, next_i) = parse_metadata_element(xml, after_name, lname)?
+            model.metadata.push(move entry)
+            i = next_i
+        } else if std.bytes.eq(lname, "resources") {
+            let (after_tag, child_sc) = skip_tag_rest(xml, after_name)?
+            i = if child_sc {
+                after_tag
+            } else {
+                parse_resources_element(
+                    xml,
+                    after_tag,
+                    limits,
+                    mut model,
+                    mut total_materials,
+                    mut total_vertices,
+                    mut total_triangles,
+                    mut total_components,
+                )?
+            }
+        } else if std.bytes.eq(lname, "build") {
+            i = parse_build_element(xml, after_name, limits, mut model)?
+        } else {
+            let (after_tag, child_sc) = skip_tag_rest(xml, after_name)?
+            i = if child_sc { after_tag } else { skip_element_body(xml, after_tag, 1u32, limits)? }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Streaming Summary Scanner (`@budget(max_heap_allocs: 0)` proven)
+// ---------------------------------------------------------------------------
+
+/// Scans a 3MF `.model` XML payload in a single pass with **zero heap allocations**,
+/// validating XML syntax, unit, colors, finite vertex coordinates, triangle indices,
+/// and 12-float transforms, while accumulating counts and local-space AABB.
+pub fn scan_model_xml_summary(xml: [u8], limits: ThreeMfLimits) -> ModelSummary fails { ThreeMfError } {
+    if xml.len() > limits.max_uncompressed_bytes {
+        fail .ZipUncompressedTooLarge {
+            size: xml.len(),
+            limit: limits.max_uncompressed_bytes,
+        }
+    }
+    let n: u64 = xml.len()
+    let i: u64 = skip_misc(xml, strip_utf8_bom(xml))?
+    if i >= n || xml[i] != '<' {
+        fail .MissingModelRoot
+    }
+    let (rns, rne, p) = read_open_tag_name(xml, i)?
+    if !std.bytes.eq(local_name(xml[rns..rne]), "model") {
+        fail .MissingModelRoot
+    }
+
+    let unit: Unit = .Millimeter
+    let sc: bool = false
+    loop {
+        p = skip_ws(xml, p)
+        if p >= n { fail .XmlMalformed { at: p } }
+        if xml[p] == '>' { p += 1u64; break }
+        if xml[p] == '/' {
+            if p + 1u64 >= n || xml[p + 1u64] != '>' { fail .XmlMalformed { at: p } }
+            p += 2u64
+            sc = true
+            break
+        }
+        let (ans, ane, avs, ave, np) = read_attr(xml, p)?
+        if std.bytes.eq(xml[ans..ane], "unit") {
+            unit = Unit.from_bytes(trim_ws_slice(xml[avs..ave]), avs)?
+        }
+        p = np
+    }
+
+    let summary: ModelSummary = ModelSummary {
+        unit,
+        metadata_count: 0u64,
+        base_material_groups: 0u64,
+        base_materials: 0u64,
+        object_count: 0u64,
+        mesh_object_count: 0u64,
+        component_object_count: 0u64,
+        total_vertices: 0u64,
+        total_triangles: 0u64,
+        total_components: 0u64,
+        build_item_count: 0u64,
+        aabb: Aabb3D.empty(),
+        total_signed_volume: 0.0,
+        total_surface_area: 0.0,
+    }
+    if sc {
+        return summary
+    }
+
+    // Track section context without heap stacks using small fixed depth counters:
+    // section: 0=model, 1=resources, 2=basematerials, 3=object, 4=mesh, 5=vertices, 6=triangles, 7=components, 8=build
+    let cur_obj_verts: u64 = 0u64
+    let cur_obj_has_mesh: bool = false
+    let cur_obj_has_comps: bool = false
+    let cur_obj_id: u32 = 0u32
+    let section: u8 = 0u8
+
+    i = p
+    loop {
+        while i < n && is_xml_ws(xml[i]) {
+            i += 1u64
+        }
+        if i + 1u64 >= n || xml[i] != '<' {
+            fail .XmlMalformed { at: i }
+        }
+        let c1: u8 = xml[i + 1u64]
+        if c1 == '!' || c1 == '?' {
+            i = skip_misc(xml, i)?
+            continue
+        }
+        if c1 == '/' {
+            let (cns, cne, next_i) = read_close_tag(xml, i)?
+            let clname: [u8] = local_name(xml[cns..cne])
+            if section == 5u8 && std.bytes.eq(clname, "vertices") {
+                section = 4u8
+            } else if section == 6u8 && std.bytes.eq(clname, "triangles") {
+                section = 4u8
+            } else if section == 4u8 && std.bytes.eq(clname, "mesh") {
+                section = 3u8
+            } else if section == 7u8 && std.bytes.eq(clname, "components") {
+                section = 3u8
+            } else if section == 3u8 && std.bytes.eq(clname, "object") {
+                if cur_obj_has_mesh { summary.mesh_object_count += 1u64 }
+                if cur_obj_has_comps { summary.component_object_count += 1u64 }
+                section = 1u8
+            } else if section == 2u8 && std.bytes.eq(clname, "basematerials") {
+                section = 1u8
+            } else if section == 1u8 && std.bytes.eq(clname, "resources") {
+                section = 0u8
+            } else if section == 8u8 && std.bytes.eq(clname, "build") {
+                section = 0u8
+            } else if section == 0u8 && std.bytes.eq(clname, "model") {
+                return summary
+            } else {
+                fail .XmlMalformed { at: i }
+            }
+            i = next_i
+            continue
+        }
+
+        // Fast paths inside <vertices> and <triangles>
+        if section == 5u8 {
+            let (ns, ne, ap) = read_open_tag_name(xml, i)?
+            if std.bytes.eq(local_name(xml[ns..ne]), "vertex") {
+                let x: f64 = 0.0
+                let y: f64 = 0.0
+                let z: f64 = 0.0
+                let mask: u8 = 0u8
+                let tag_sc: bool = false
+                loop {
+                    while ap < n && is_xml_ws(xml[ap]) { ap += 1u64 }
+                    if ap >= n { fail .XmlMalformed { at: ap } }
+                    if xml[ap] == '/' {
+                        if ap + 1u64 >= n || xml[ap + 1u64] != '>' { fail .XmlMalformed { at: ap } }
+                        ap += 2u64
+                        tag_sc = true
+                        break
+                    }
+                    if xml[ap] == '>' { ap += 1u64; break }
+                    let (ans, ane, avs, ave, np) = read_attr(xml, ap)?
+                    if ane - ans == 1u64 {
+                        let k: u8 = xml[ans]
+                        if k == 'x' { x = parse_f64_xml(xml[avs..ave], avs)?; mask = mask | 1u8 }
+                        else if k == 'y' { y = parse_f64_xml(xml[avs..ave], avs)?; mask = mask | 2u8 }
+                        else if k == 'z' { z = parse_f64_xml(xml[avs..ave], avs)?; mask = mask | 4u8 }
+                    }
+                    ap = np
+                }
+                if !tag_sc { ap = skip_element_body(xml, ap, 6u32, limits)? }
+                if mask != 7u8 { fail .MissingAttribute { at: i } }
+                if summary.total_vertices >= limits.max_vertices {
+                    fail .LimitExceeded { limit: limits.max_vertices }
+                }
+                summary.total_vertices += 1u64
+                cur_obj_verts += 1u64
+                summary.aabb.include(Vertex { x, y, z })
+                i = ap
+            } else {
+                let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+                i = if tag_sc { after_tag } else { skip_element_body(xml, after_tag, 6u32, limits)? }
+            }
+            continue
+        }
+
+        if section == 6u8 {
+            let (ns, ne, ap) = read_open_tag_name(xml, i)?
+            if std.bytes.eq(local_name(xml[ns..ne]), "triangle") {
+                let v1: u32 = 0u32
+                let v2: u32 = 0u32
+                let v3: u32 = 0u32
+                let mask: u8 = 0u8
+                let tag_sc: bool = false
+                loop {
+                    while ap < n && is_xml_ws(xml[ap]) { ap += 1u64 }
+                    if ap >= n { fail .XmlMalformed { at: ap } }
+                    if xml[ap] == '/' {
+                        if ap + 1u64 >= n || xml[ap + 1u64] != '>' { fail .XmlMalformed { at: ap } }
+                        ap += 2u64
+                        tag_sc = true
+                        break
+                    }
+                    if xml[ap] == '>' { ap += 1u64; break }
+                    let (ans, ane, avs, ave, np) = read_attr(xml, ap)?
+                    if ane - ans == 2u64 && xml[ans] == 'v' {
+                        let a1: u8 = xml[ans + 1u64]
+                        if a1 == '1' { v1 = parse_u32_bytes(xml[avs..ave], avs)?; mask = mask | 1u8 }
+                        else if a1 == '2' { v2 = parse_u32_bytes(xml[avs..ave], avs)?; mask = mask | 2u8 }
+                        else if a1 == '3' { v3 = parse_u32_bytes(xml[avs..ave], avs)?; mask = mask | 4u8 }
+                    }
+                    ap = np
+                }
+                if !tag_sc { ap = skip_element_body(xml, ap, 6u32, limits)? }
+                if mask != 7u8 { fail .MissingAttribute { at: i } }
+                if v1.to_u64() >= cur_obj_verts || v2.to_u64() >= cur_obj_verts || v3.to_u64() >= cur_obj_verts {
+                    let bad_v: u32 = if v1.to_u64() >= cur_obj_verts { v1 } else if v2.to_u64() >= cur_obj_verts { v2 } else { v3 }
+                    fail .VertexIndexOutOfBounds {
+                        object_id: cur_obj_id,
+                        triangle_index: summary.total_triangles,
+                        vertex_index: bad_v,
+                        vertex_count: cur_obj_verts,
+                    }
+                }
+                if v1 == v2 || v2 == v3 || v1 == v3 {
+                    fail .DegenerateTriangle { object_id: cur_obj_id, triangle_index: summary.total_triangles }
+                }
+                if summary.total_triangles >= limits.max_triangles {
+                    fail .LimitExceeded { limit: limits.max_triangles }
+                }
+                summary.total_triangles += 1u64
+                i = ap
+            } else {
+                let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+                i = if tag_sc { after_tag } else { skip_element_body(xml, after_tag, 6u32, limits)? }
+            }
+            continue
+        }
+
+        let (ns, ne, ap) = read_open_tag_name(xml, i)?
+        let lname: [u8] = local_name(xml[ns..ne])
+        if section == 0u8 {
+            if std.bytes.eq(lname, "metadata") {
+                let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+                i = if tag_sc { after_tag } else { skip_element_body(xml, after_tag, 2u32, limits)? }
+                summary.metadata_count += 1u64
+            } else if std.bytes.eq(lname, "resources") {
+                let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+                if !tag_sc { section = 1u8 }
+                i = after_tag
+            } else if std.bytes.eq(lname, "build") {
+                let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+                if !tag_sc { section = 8u8 }
+                i = after_tag
+            } else {
+                let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+                i = if tag_sc { after_tag } else { skip_element_body(xml, after_tag, 2u32, limits)? }
+            }
+        } else if section == 1u8 {
+            if std.bytes.eq(lname, "basematerials") {
+                let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+                summary.base_material_groups += 1u64
+                if !tag_sc { section = 2u8 }
+                i = after_tag
+            } else if std.bytes.eq(lname, "object") {
+                let oid: u32 = 0u32
+                let tag_sc: bool = false
+                loop {
+                    ap = skip_ws(xml, ap)
+                    if ap >= n { fail .XmlMalformed { at: ap } }
+                    if xml[ap] == '/' {
+                        if ap + 1u64 >= n || xml[ap + 1u64] != '>' { fail .XmlMalformed { at: ap } }
+                        ap += 2u64
+                        tag_sc = true
+                        break
+                    }
+                    if xml[ap] == '>' { ap += 1u64; break }
+                    let (ans, ane, avs, ave, np) = read_attr(xml, ap)?
+                    let aname: [u8] = xml[ans..ane]
+                    if std.bytes.eq(aname, "id") {
+                        oid = parse_u32_bytes(xml[avs..ave], avs)?
+                    } else if std.bytes.eq(aname, "type") {
+                        let _ = ObjectType.from_bytes(trim_ws_slice(xml[avs..ave]), avs)?
+                    }
+                    ap = np
+                }
+                if summary.object_count >= limits.max_objects {
+                    fail .LimitExceeded { limit: limits.max_objects }
+                }
+                summary.object_count += 1u64
+                cur_obj_id = oid
+                cur_obj_verts = 0u64
+                cur_obj_has_mesh = false
+                cur_obj_has_comps = false
+                if !tag_sc { section = 3u8 }
+                i = ap
+            } else {
+                let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+                i = if tag_sc { after_tag } else { skip_element_body(xml, after_tag, 3u32, limits)? }
+            }
+        } else if section == 2u8 {
+            if std.bytes.eq(lname, "base") {
+                let tag_sc: bool = false
+                loop {
+                    ap = skip_ws(xml, ap)
+                    if ap >= n { fail .XmlMalformed { at: ap } }
+                    if xml[ap] == '/' {
+                        if ap + 1u64 >= n || xml[ap + 1u64] != '>' { fail .XmlMalformed { at: ap } }
+                        ap += 2u64
+                        tag_sc = true
+                        break
+                    }
+                    if xml[ap] == '>' { ap += 1u64; break }
+                    let (ans, ane, avs, ave, np) = read_attr(xml, ap)?
+                    if std.bytes.eq(xml[ans..ane], "displaycolor") {
+                        let _ = ColorRgba.parse_bytes(trim_ws_slice(xml[avs..ave]), avs)?
+                    }
+                    ap = np
+                }
+                if !tag_sc { ap = skip_element_body(xml, ap, 4u32, limits)? }
+                summary.base_materials += 1u64
+                i = ap
+            } else {
+                let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+                i = if tag_sc { after_tag } else { skip_element_body(xml, after_tag, 4u32, limits)? }
+            }
+        } else if section == 3u8 {
+            let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+            if std.bytes.eq(lname, "mesh") {
+                cur_obj_has_mesh = true
+                if !tag_sc { section = 4u8 }
+                i = after_tag
+            } else if std.bytes.eq(lname, "components") {
+                cur_obj_has_comps = true
+                if !tag_sc { section = 7u8 }
+                i = after_tag
+            } else {
+                i = if tag_sc { after_tag } else { skip_element_body(xml, after_tag, 4u32, limits)? }
+            }
+        } else if section == 4u8 {
+            let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+            if std.bytes.eq(lname, "vertices") {
+                if !tag_sc { section = 5u8 }
+                i = after_tag
+            } else if std.bytes.eq(lname, "triangles") {
+                if !tag_sc { section = 6u8 }
+                i = after_tag
+            } else {
+                i = if tag_sc { after_tag } else { skip_element_body(xml, after_tag, 5u32, limits)? }
+            }
+        } else if section == 7u8 {
+            if std.bytes.eq(lname, "component") {
+                let tag_sc: bool = false
+                loop {
+                    ap = skip_ws(xml, ap)
+                    if ap >= n { fail .XmlMalformed { at: ap } }
+                    if xml[ap] == '/' {
+                        if ap + 1u64 >= n || xml[ap + 1u64] != '>' { fail .XmlMalformed { at: ap } }
+                        ap += 2u64
+                        tag_sc = true
+                        break
+                    }
+                    if xml[ap] == '>' { ap += 1u64; break }
+                    let (ans, ane, avs, ave, np) = read_attr(xml, ap)?
+                    if std.bytes.eq(xml[ans..ane], "transform") {
+                        let _ = parse_transform_bytes(xml[avs..ave], avs)?
+                    }
+                    ap = np
+                }
+                if !tag_sc { ap = skip_element_body(xml, ap, 5u32, limits)? }
+                summary.total_components += 1u64
+                i = ap
+            } else {
+                let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+                i = if tag_sc { after_tag } else { skip_element_body(xml, after_tag, 5u32, limits)? }
+            }
+        } else if section == 8u8 {
+            if std.bytes.eq(lname, "item") {
+                let tag_sc: bool = false
+                loop {
+                    ap = skip_ws(xml, ap)
+                    if ap >= n { fail .XmlMalformed { at: ap } }
+                    if xml[ap] == '/' {
+                        if ap + 1u64 >= n || xml[ap + 1u64] != '>' { fail .XmlMalformed { at: ap } }
+                        ap += 2u64
+                        tag_sc = true
+                        break
+                    }
+                    if xml[ap] == '>' { ap += 1u64; break }
+                    let (ans, ane, avs, ave, np) = read_attr(xml, ap)?
+                    if std.bytes.eq(xml[ans..ane], "transform") {
+                        let _ = parse_transform_bytes(xml[avs..ave], avs)?
+                    }
+                    ap = np
+                }
+                if !tag_sc { ap = skip_element_body(xml, ap, 3u32, limits)? }
+                summary.build_item_count += 1u64
+                i = ap
+            } else {
+                let (after_tag, tag_sc) = skip_tag_rest(xml, ap)?
+                i = if tag_sc { after_tag } else { skip_element_body(xml, after_tag, 3u32, limits)? }
+            }
+        } else {
+            fail .XmlMalformed { at: i }
+        }
+    }
+}

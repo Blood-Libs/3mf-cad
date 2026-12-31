@@ -1,0 +1,599 @@
+/// 3MF Core Specification v1.2.3 + Materials & Properties + Production extensions
+/// data model, sRGB colors, 3D row-vector affine transforms, and AABB / summary types.
+namespace threemf_cad
+
+/// Model measurement unit (`<model unit="...">`, default `Millimeter`).
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    Micron
+    Millimeter
+    Centimeter
+    Inch
+    Foot
+    Meter
+}
+
+/// Returns the canonical 3MF lowercase string spelling of `u`.
+pub fn Unit.to_str(u: Unit) -> str {
+    match u {
+        .Micron => "micron",
+        .Millimeter => "millimeter",
+        .Centimeter => "centimeter",
+        .Inch => "inch",
+        .Foot => "foot",
+        .Meter => "meter",
+    }
+}
+
+/// Returns the stable numeric tag (`0..=5`) for `u`.
+pub fn Unit.to_code(u: Unit) -> u8 {
+    match u {
+        .Micron => 0u8,
+        .Millimeter => 1u8,
+        .Centimeter => 2u8,
+        .Inch => 3u8,
+        .Foot => 4u8,
+        .Meter => 5u8,
+    }
+}
+
+/// Returns the scale factor in meters per unit (useful for cross-unit CAD conversion).
+pub fn Unit.meters_per_unit(u: Unit) -> f64 {
+    match u {
+        .Micron => 0.000_001,
+        .Millimeter => 0.001,
+        .Centimeter => 0.01,
+        .Inch => 0.0254,
+        .Foot => 0.3048,
+        .Meter => 1.0,
+    }
+}
+
+/// Parses a 3MF `unit` attribute byte slice (strictly lowercase per Core Spec v1.2.3).
+pub fn Unit.from_bytes(b: [u8], at: u64) -> Unit fails { ThreeMfError } {
+    if std.bytes.eq(b, "millimeter") {
+        .Millimeter
+    } else if std.bytes.eq(b, "micron") {
+        .Micron
+    } else if std.bytes.eq(b, "centimeter") {
+        .Centimeter
+    } else if std.bytes.eq(b, "inch") {
+        .Inch
+    } else if std.bytes.eq(b, "foot") {
+        .Foot
+    } else if std.bytes.eq(b, "meter") {
+        .Meter
+    } else {
+        fail .InvalidUnit { at }
+    }
+}
+
+/// Object role (`<object type="...">`, default `Model`).
+@derive(Copy, Eq, Show)
+pub enum ObjectType {
+    Model
+    SolidSupport
+    Support
+    Surface
+    Other
+}
+
+/// Returns the canonical 3MF lowercase string spelling of `t`.
+pub fn ObjectType.to_str(t: ObjectType) -> str {
+    match t {
+        .Model => "model",
+        .SolidSupport => "solidsupport",
+        .Support => "support",
+        .Surface => "surface",
+        .Other => "other",
+    }
+}
+
+/// Returns the stable numeric tag (`0..=4`) for `t`.
+pub fn ObjectType.to_code(t: ObjectType) -> u8 {
+    match t {
+        .Model => 0u8,
+        .SolidSupport => 1u8,
+        .Support => 2u8,
+        .Surface => 3u8,
+        .Other => 4u8,
+    }
+}
+
+/// Parses a 3MF `<object type="...">` attribute byte slice.
+pub fn ObjectType.from_bytes(b: [u8], at: u64) -> ObjectType fails { ThreeMfError } {
+    if std.bytes.eq(b, "model") {
+        .Model
+    } else if std.bytes.eq(b, "solidsupport") {
+        .SolidSupport
+    } else if std.bytes.eq(b, "support") {
+        .Support
+    } else if std.bytes.eq(b, "surface") {
+        .Surface
+    } else if std.bytes.eq(b, "other") {
+        .Other
+    } else {
+        fail .InvalidObjectType { at }
+    }
+}
+
+/// 8-bit sRGB + alpha color (`#RRGGBB` -> `a = 255`, or `#RRGGBBAA`).
+@derive(Copy, Eq, Show)
+pub struct ColorRgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+@inline
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10u8
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10u8
+    } else {
+        255u8
+    }
+}
+
+/// Parses a `#RRGGBB` or `#RRGGBBAA` sRGB color token.
+pub fn ColorRgba.parse_bytes(b: [u8], at: u64) -> ColorRgba fails { ThreeMfError } {
+    let n: u64 = b.len()
+    if (n != 7u64 && n != 9u64) || b[0u64] != '#' {
+        fail .InvalidColor { at }
+    }
+    let r0: u8 = hex_nibble(b[1u64])
+    let r1: u8 = hex_nibble(b[2u64])
+    let g0: u8 = hex_nibble(b[3u64])
+    let g1: u8 = hex_nibble(b[4u64])
+    let b0: u8 = hex_nibble(b[5u64])
+    let b1: u8 = hex_nibble(b[6u64])
+    if (r0 | r1 | g0 | g1 | b0 | b1) >= 16u8 {
+        fail .InvalidColor { at }
+    }
+    let a: u8 = if n == 9u64 {
+        let a0: u8 = hex_nibble(b[7u64])
+        let a1: u8 = hex_nibble(b[8u64])
+        if (a0 | a1) >= 16u8 {
+            fail .InvalidColor { at }
+        }
+        (a0 << 4u8) | a1
+    } else {
+        255u8
+    }
+    ColorRgba {
+        r: (r0 << 4u8) | r1,
+        g: (g0 << 4u8) | g1,
+        b: (b0 << 4u8) | b1,
+        a,
+    }
+}
+
+/// Formats `c` as uppercase `#RRGGBB` (when `a == 255`) or `#RRGGBBAA`.
+pub fn ColorRgba.to_hex(c: ColorRgba) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9u64)
+    out.push_byte('#')
+    out.push_hex(c.r.to_u64(), 2u64, .Upper)
+    out.push_hex(c.g.to_u64(), 2u64, .Upper)
+    out.push_hex(c.b.to_u64(), 2u64, .Upper)
+    if c.a != 255u8 {
+        out.push_hex(c.a.to_u64(), 2u64, .Upper)
+    }
+    out.to_str() ?? "#000000"
+}
+
+/// 3MF 3D affine transformation matrix (`m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32`).
+///
+/// Per 3MF Core Specification Section 3.3, points are row vectors `[x y z 1]` multiplied on the
+/// right by the 4x4 matrix whose first three columns are stored row-major and whose fourth
+/// column is `[0, 0, 0, 1]^T`:
+/// - `x' = x*m00 + y*m10 + z*m20 + m30`
+/// - `y' = x*m01 + y*m11 + z*m21 + m31`
+/// - `z' = x*m02 + y*m12 + z*m22 + m32`
+@derive(Copy, Show)
+pub struct Transform3D {
+    pub m00: f64
+    pub m01: f64
+    pub m02: f64
+    pub m10: f64
+    pub m11: f64
+    pub m12: f64
+    pub m20: f64
+    pub m21: f64
+    pub m22: f64
+    pub m30: f64
+    pub m31: f64
+    pub m32: f64
+}
+
+/// Returns the 3D identity transform.
+pub fn Transform3D.identity() -> Transform3D {
+    Transform3D {
+        m00: 1.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0,
+        m30: 0.0, m31: 0.0, m32: 0.0,
+    }
+}
+
+/// Returns a pure translation transform by `(tx, ty, tz)`.
+pub fn Transform3D.translation(tx: f64, ty: f64, tz: f64) -> Transform3D {
+    Transform3D {
+        m00: 1.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0,
+        m30: tx,  m31: ty,  m32: tz,
+    }
+}
+
+/// Returns an axis-aligned scale transform by `(sx, sy, sz)`.
+pub fn Transform3D.scale(sx: f64, sy: f64, sz: f64) -> Transform3D {
+    Transform3D {
+        m00: sx,  m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: sy,  m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: sz,
+        m30: 0.0, m31: 0.0, m32: 0.0,
+    }
+}
+
+/// Constructs a `Transform3D` from its 12 row-major entries `[m00..m32]`.
+pub fn Transform3D.from_array(a: [f64; 12]) -> Transform3D {
+    Transform3D {
+        m00: a[0u64],  m01: a[1u64],  m02: a[2u64],
+        m10: a[3u64],  m11: a[4u64],  m12: a[5u64],
+        m20: a[6u64],  m21: a[7u64],  m22: a[8u64],
+        m30: a[9u64],  m31: a[10u64], m32: a[11u64],
+    }
+}
+
+/// Exports the 12 row-major entries `[m00..m32]`.
+pub fn Transform3D.to_array(t: Transform3D) -> [f64; 12] {
+    [
+        t.m00, t.m01, t.m02,
+        t.m10, t.m11, t.m12,
+        t.m20, t.m21, t.m22,
+        t.m30, t.m31, t.m32,
+    ]
+}
+
+/// Returns `true` iff all 12 entries are finite IEEE-754 floats.
+pub fn Transform3D.is_finite(t: Transform3D) -> bool {
+    t.m00.is_finite() && t.m01.is_finite() && t.m02.is_finite()
+        && t.m10.is_finite() && t.m11.is_finite() && t.m12.is_finite()
+        && t.m20.is_finite() && t.m21.is_finite() && t.m22.is_finite()
+        && t.m30.is_finite() && t.m31.is_finite() && t.m32.is_finite()
+}
+
+/// Returns `true` iff `t` equals the exact identity matrix.
+pub fn Transform3D.is_identity(t: Transform3D) -> bool {
+    t.m00 == 1.0 && t.m01 == 0.0 && t.m02 == 0.0
+        && t.m10 == 0.0 && t.m11 == 1.0 && t.m12 == 0.0
+        && t.m20 == 0.0 && t.m21 == 0.0 && t.m22 == 1.0
+        && t.m30 == 0.0 && t.m31 == 0.0 && t.m32 == 0.0
+}
+
+/// Applies `t` to a 3D vertex `v` (`[v.x, v.y, v.z, 1] * t`).
+@inline
+pub fn Transform3D.apply_vertex(t: Transform3D, v: Vertex) -> Vertex {
+    Vertex {
+        x: v.x * t.m00 + v.y * t.m10 + v.z * t.m20 + t.m30,
+        y: v.x * t.m01 + v.y * t.m11 + v.z * t.m21 + t.m31,
+        z: v.x * t.m02 + v.y * t.m12 + v.z * t.m22 + t.m32,
+    }
+}
+
+/// Composes two row-vector affine transforms so `compose(local, parent).apply_vertex(v)`
+/// equals `parent.apply_vertex(local.apply_vertex(v))` (matrix product `local * parent`).
+pub fn Transform3D.compose(local: Transform3D, parent: Transform3D) -> Transform3D {
+    Transform3D {
+        m00: local.m00 * parent.m00 + local.m01 * parent.m10 + local.m02 * parent.m20,
+        m01: local.m00 * parent.m01 + local.m01 * parent.m11 + local.m02 * parent.m21,
+        m02: local.m00 * parent.m02 + local.m01 * parent.m12 + local.m02 * parent.m22,
+
+        m10: local.m10 * parent.m00 + local.m11 * parent.m10 + local.m12 * parent.m20,
+        m11: local.m10 * parent.m01 + local.m11 * parent.m11 + local.m12 * parent.m21,
+        m12: local.m10 * parent.m02 + local.m11 * parent.m12 + local.m12 * parent.m22,
+
+        m20: local.m20 * parent.m00 + local.m21 * parent.m10 + local.m22 * parent.m20,
+        m21: local.m20 * parent.m01 + local.m21 * parent.m11 + local.m22 * parent.m21,
+        m22: local.m20 * parent.m02 + local.m21 * parent.m12 + local.m22 * parent.m22,
+
+        m30: local.m30 * parent.m00 + local.m31 * parent.m10 + local.m32 * parent.m20 + parent.m30,
+        m31: local.m30 * parent.m01 + local.m31 * parent.m11 + local.m32 * parent.m21 + parent.m31,
+        m32: local.m30 * parent.m02 + local.m31 * parent.m12 + local.m32 * parent.m22 + parent.m32,
+    }
+}
+
+/// Determinant of the upper-left 3x3 linear submatrix (negative indicates a reflection).
+pub fn Transform3D.determinant(t: Transform3D) -> f64 {
+    t.m00 * (t.m11 * t.m22 - t.m12 * t.m21)
+        - t.m01 * (t.m10 * t.m22 - t.m12 * t.m20)
+        + t.m02 * (t.m10 * t.m21 - t.m11 * t.m20)
+}
+
+/// A 3D vertex coordinate `(x, y, z)` in model units.
+@derive(Copy, Show)
+pub struct Vertex {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// Returns `true` iff all three coordinates are finite IEEE-754 floats.
+@inline
+pub fn Vertex.is_finite(v: Vertex) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// A triangle referencing three distinct vertex indices plus optional per-triangle / per-vertex
+/// material property overrides (`pid`, `p1`, `p2`, `p3`).
+@derive(Copy, Eq, Show)
+pub struct Triangle {
+    pub v1: u32
+    pub v2: u32
+    pub v3: u32
+    pub pid: Option<u32> = .None
+    pub p1: Option<u32> = .None
+    pub p2: Option<u32> = .None
+    pub p3: Option<u32> = .None
+}
+
+/// Creates a plain triangle with vertex indices `(v1, v2, v3)` and no material overrides.
+pub fn Triangle.new(v1: u32, v2: u32, v3: u32) -> Triangle {
+    Triangle { v1, v2, v3 }
+}
+
+/// A triangle mesh (`<mesh><vertices>...</vertices><triangles>...</triangles></mesh>`).
+pub struct Mesh {
+    pub vertices: Vec<Vertex>
+    pub triangles: Vec<Triangle>
+}
+
+/// Creates an empty triangle mesh.
+pub fn Mesh.new() -> Mesh {
+    Mesh {
+        vertices: Vec.new<Vertex>(),
+        triangles: Vec.new<Triangle>(),
+    }
+}
+
+/// A single `<component>` reference inside an `<object><components>` assembly.
+///
+/// `path` and `uuid` capture the 3MF Production Extension attributes `p:path` and `p:UUID`.
+pub struct Component {
+    pub object_id: u32
+    pub transform: Option<Transform3D> = .None
+    pub path: Option<str> = .None
+    pub uuid: Option<str> = .None
+}
+
+/// A `<base>` entry inside a `<basematerials>` (or `<m:basematerials>`) resource group.
+pub struct BaseMaterial {
+    pub name: str
+    pub display_color: str
+    pub rgba: ColorRgba
+}
+
+/// A `<basematerials id="...">` resource group.
+pub struct BaseMaterialsGroup {
+    pub id: u32
+    pub materials: Vec<BaseMaterial>
+}
+
+/// A `<metadata name="..." preserve="1">` entry on `<model>`, `<object>`, or `<item>`.
+pub struct MetadataEntry {
+    pub name: str
+    pub value: str
+    pub preserve: bool = false
+    pub meta_type: Option<str> = .None
+}
+
+/// A `<object>` resource inside `<resources>` (contains either `mesh` or `components`).
+pub struct Object {
+    pub id: u32
+    pub object_type: ObjectType = .Model
+    pub name: Option<str> = .None
+    pub part_number: Option<str> = .None
+    pub pid: Option<u32> = .None
+    pub pindex: Option<u32> = .None
+    pub uuid: Option<str> = .None
+    pub metadata: Vec<MetadataEntry> = []
+    pub mesh: Option<Mesh> = .None
+    pub components: Vec<Component> = []
+}
+
+/// A `<build><item>` entry instantiating a resource object on the build plate.
+pub struct BuildItem {
+    pub object_id: u32
+    pub transform: Option<Transform3D> = .None
+    pub part_number: Option<str> = .None
+    pub uuid: Option<str> = .None
+    pub metadata: Vec<MetadataEntry> = []
+}
+
+/// A complete parsed 3MF `<model>` document.
+pub struct Model {
+    pub unit: Unit = .Millimeter
+    pub xml_lang: Option<str> = .None
+    pub xmlns: str = NS_CORE
+    pub xmlns_m: Option<str> = .None
+    pub xmlns_p: Option<str> = .None
+    pub required_extensions: Option<str> = .None
+    pub metadata: Vec<MetadataEntry> = []
+    pub base_materials: Vec<BaseMaterialsGroup> = []
+    pub objects: Vec<Object> = []
+    pub build_uuid: Option<str> = .None
+    pub build_items: Vec<BuildItem> = []
+}
+
+/// Creates an empty millimeter `Model` with the standard 3MF Core namespace.
+pub fn Model.new() -> Model {
+    Model {}
+}
+
+/// Looks up the first top-level `<metadata>` entry matching `name`.
+pub fn Model.metadata_value(model: Model, name: str) -> Option<view str> {
+    let i: u64 = 0u64
+    let n: u64 = model.metadata.len()
+    while i < n {
+        if model.metadata[i].name == name {
+            return .Some(model.metadata[i].value)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// One `.model` part stored in a `.3mf` OPC package.
+pub struct PackageModel {
+    pub path: str
+    pub model: Model
+}
+
+/// One OPC `[Content_Types].xml` mapping (`Default` extension or `Override` part name).
+pub struct OpcContentType {
+    pub is_override: bool
+    pub key: str
+    pub content_type: str
+}
+
+/// One OPC `_rels/*.rels` relationship entry.
+pub struct OpcRel {
+    pub id: str
+    pub rel_type: str
+    pub target: str
+}
+
+/// A decoded `.3mf` OPC package containing all model parts, content types, and relationships.
+pub struct ThreeMfPackage {
+    pub primary_model_path: str
+    pub models: Vec<PackageModel>
+    pub content_types: Vec<OpcContentType>
+    pub relationships: Vec<OpcRel>
+}
+
+/// 3D axis-aligned bounding box (AABB).
+@derive(Copy, Show)
+pub struct Aabb3D {
+    pub valid: bool
+    pub min_x: f64
+    pub min_y: f64
+    pub min_z: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub max_z: f64
+}
+
+/// Returns an empty (invalid) 3D bounding box.
+pub fn Aabb3D.empty() -> Aabb3D {
+    Aabb3D {
+        valid: false,
+        min_x: 0.0, min_y: 0.0, min_z: 0.0,
+        max_x: 0.0, max_y: 0.0, max_z: 0.0,
+    }
+}
+
+/// Expands `box` in-place to include `v`.
+@inline
+pub fn Aabb3D.include(mut b: Aabb3D, v: Vertex) {
+    if !b.valid {
+        b.valid = true
+        b.min_x = v.x
+        b.min_y = v.y
+        b.min_z = v.z
+        b.max_x = v.x
+        b.max_y = v.y
+        b.max_z = v.z
+    } else {
+        if v.x < b.min_x { b.min_x = v.x }
+        if v.y < b.min_y { b.min_y = v.y }
+        if v.z < b.min_z { b.min_z = v.z }
+        if v.x > b.max_x { b.max_x = v.x }
+        if v.y > b.max_y { b.max_y = v.y }
+        if v.z > b.max_z { b.max_z = v.z }
+    }
+}
+
+/// Merges `other` into `b`.
+pub fn Aabb3D.merge(mut b: Aabb3D, other: Aabb3D) {
+    if !other.valid {
+        return
+    }
+    if !b.valid {
+        b.valid = true
+        b.min_x = other.min_x
+        b.min_y = other.min_y
+        b.min_z = other.min_z
+        b.max_x = other.max_x
+        b.max_y = other.max_y
+        b.max_z = other.max_z
+    } else {
+        if other.min_x < b.min_x { b.min_x = other.min_x }
+        if other.min_y < b.min_y { b.min_y = other.min_y }
+        if other.min_z < b.min_z { b.min_z = other.min_z }
+        if other.max_x > b.max_x { b.max_x = other.max_x }
+        if other.max_y > b.max_y { b.max_y = other.max_y }
+        if other.max_z > b.max_z { b.max_z = other.max_z }
+    }
+}
+
+/// X extent (`max_x - min_x`, or `0.0` if empty).
+pub fn Aabb3D.size_x(b: Aabb3D) -> f64 {
+    if b.valid { b.max_x - b.min_x } else { 0.0 }
+}
+
+/// Y extent (`max_y - min_y`, or `0.0` if empty).
+pub fn Aabb3D.size_y(b: Aabb3D) -> f64 {
+    if b.valid { b.max_y - b.min_y } else { 0.0 }
+}
+
+/// Z extent (`max_z - min_z`, or `0.0` if empty).
+pub fn Aabb3D.size_z(b: Aabb3D) -> f64 {
+    if b.valid { b.max_z - b.min_z } else { 0.0 }
+}
+
+/// Geometric center of `b`, or `(0, 0, 0)` if empty.
+pub fn Aabb3D.center(b: Aabb3D) -> Vertex {
+    if b.valid {
+        Vertex {
+            x: (b.min_x + b.max_x) * 0.5,
+            y: (b.min_y + b.max_y) * 0.5,
+            z: (b.min_z + b.max_z) * 0.5,
+        }
+    } else {
+        Vertex { x: 0.0, y: 0.0, z: 0.0 }
+    }
+}
+
+/// Geometry analytics for a single transformed mesh.
+@derive(Copy, Show)
+pub struct MeshStats {
+    pub vertex_count: u64
+    pub triangle_count: u64
+    pub aabb: Aabb3D
+    pub signed_volume: f64
+    pub surface_area: f64
+}
+
+/// Summary statistics for a 3MF model (produced either by full build-graph evaluation or
+/// by the zero-allocation streaming XML scanner).
+@derive(Copy, Show)
+pub struct ModelSummary {
+    pub unit: Unit
+    pub metadata_count: u64
+    pub base_material_groups: u64
+    pub base_materials: u64
+    pub object_count: u64
+    pub mesh_object_count: u64
+    pub component_object_count: u64
+    pub total_vertices: u64
+    pub total_triangles: u64
+    pub total_components: u64
+    pub build_item_count: u64
+    pub aabb: Aabb3D
+    pub total_signed_volume: f64
+    pub total_surface_area: f64
+}

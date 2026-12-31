@@ -1,0 +1,909 @@
+/// Comprehensive unit, integration, upstream `3mf-rs` parity, OPC/ZIP, validation,
+/// 3D geometry analytics, and round-trip tests for `threemf_cad`.
+namespace threemf_cad
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+/// Builds a closed axis-aligned unit box `[0, sx] x [0, sy] x [0, sz]` with outward CCW winding
+/// (8 vertices, 12 triangles; volume = sx*sy*sz, surface area = 2*(sx*sy + sy*sz + sz*sx)).
+priv fn make_box_mesh(sx: f64, sy: f64, sz: f64) -> Mesh {
+    let verts: Vec<Vertex> = [
+        Vertex { x: 0.0, y: 0.0, z: 0.0 },
+        Vertex { x: sx,  y: 0.0, z: 0.0 },
+        Vertex { x: sx,  y: sy,  z: 0.0 },
+        Vertex { x: 0.0, y: sy,  z: 0.0 },
+        Vertex { x: 0.0, y: 0.0, z: sz  },
+        Vertex { x: sx,  y: 0.0, z: sz  },
+        Vertex { x: sx,  y: sy,  z: sz  },
+        Vertex { x: 0.0, y: sy,  z: sz  },
+    ]
+    let tris: Vec<Triangle> = [
+        // Bottom (z = 0, normal -z)
+        Triangle.new(0u32, 2u32, 1u32),
+        Triangle.new(0u32, 3u32, 2u32),
+        // Top (z = sz, normal +z)
+        Triangle.new(4u32, 5u32, 6u32),
+        Triangle.new(4u32, 6u32, 7u32),
+        // Front (y = 0, normal -y)
+        Triangle.new(0u32, 1u32, 5u32),
+        Triangle.new(0u32, 5u32, 4u32),
+        // Back (y = sy, normal +y)
+        Triangle.new(3u32, 6u32, 2u32),
+        Triangle.new(3u32, 7u32, 6u32),
+        // Left (x = 0, normal -x)
+        Triangle.new(0u32, 4u32, 7u32),
+        Triangle.new(0u32, 7u32, 3u32),
+        // Right (x = sx, normal +x)
+        Triangle.new(1u32, 2u32, 6u32),
+        Triangle.new(1u32, 6u32, 5u32),
+    ]
+    Mesh {
+        vertices: move verts,
+        triangles: move tris,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unit, ObjectType, ColorRgba, Transform3D basics
+// ---------------------------------------------------------------------------
+
+test "unit_and_object_type_parsing_and_conversion" {
+    assert Unit.from_bytes("micron", 0u64)? == .Micron
+    assert Unit.from_bytes("millimeter", 0u64)? == .Millimeter
+    assert Unit.from_bytes("centimeter", 0u64)? == .Centimeter
+    assert Unit.from_bytes("inch", 0u64)? == .Inch
+    assert Unit.from_bytes("foot", 0u64)? == .Foot
+    assert Unit.from_bytes("meter", 0u64)? == .Meter
+    assert Unit.Millimeter.to_str() == "millimeter"
+    assert approx(Unit.Inch.meters_per_unit(), 0.0254, 1e-12)
+    assert approx(Unit.Foot.meters_per_unit(), 0.3048, 1e-12)
+
+    let bad_u: Result<Unit, ThreeMfError> = try Unit.from_bytes("yard", 5u64)
+    assert bad_u is .Err(.InvalidUnit { at: 5u64 })
+
+    assert ObjectType.from_bytes("model", 0u64)? == .Model
+    assert ObjectType.from_bytes("solidsupport", 0u64)? == .SolidSupport
+    assert ObjectType.from_bytes("support", 0u64)? == .Support
+    assert ObjectType.from_bytes("surface", 0u64)? == .Surface
+    assert ObjectType.from_bytes("other", 0u64)? == .Other
+    assert ObjectType.SolidSupport.to_str() == "solidsupport"
+
+    let bad_t: Result<ObjectType, ThreeMfError> = try ObjectType.from_bytes("mesh", 2u64)
+    assert bad_t is .Err(.InvalidObjectType { at: 2u64 })
+}
+
+test "color_rgba_hex_parsing_and_formatting" {
+    let c6: ColorRgba = ColorRgba.parse_bytes("#1a2B3c", 0u64)?
+    assert c6 == ColorRgba { r: 0x1Au8, g: 0x2Bu8, b: 0x3Cu8, a: 0xFFu8 }
+    assert c6.to_hex() == "#1A2B3C"
+
+    let c8: ColorRgba = ColorRgba.parse_bytes("#FF804080", 0u64)?
+    assert c8 == ColorRgba { r: 0xFFu8, g: 0x80u8, b: 0x40u8, a: 0x80u8 }
+    assert c8.to_hex() == "#FF804080"
+
+    let bad1: Result<ColorRgba, ThreeMfError> = try ColorRgba.parse_bytes("FF0000", 1u64)
+    assert bad1 is .Err(.InvalidColor { at: 1u64 })
+    let bad2: Result<ColorRgba, ThreeMfError> = try ColorRgba.parse_bytes("#12345", 2u64)
+    assert bad2 is .Err(.InvalidColor { at: 2u64 })
+    let bad3: Result<ColorRgba, ThreeMfError> = try ColorRgba.parse_bytes("#GGGGGG", 3u64)
+    assert bad3 is .Err(.InvalidColor { at: 3u64 })
+}
+
+test "transform3d_parsing_application_and_composition" {
+    let id: Transform3D = Transform3D.identity()
+    assert id.is_identity()
+    assert approx(id.determinant(), 1.0, 1e-12)
+
+    let raw: [u8] = "0.0393701 0 0 0 0.0393701 0 0 0 0.0393701 10.5 -2.25 4"
+    let xf: Transform3D = parse_transform_bytes(raw, 0u64)?
+    assert approx(xf.m00, 0.0393701, 1e-12)
+    assert approx(xf.m30, 10.5, 1e-12)
+    assert approx(xf.m31, -2.25, 1e-12)
+    assert approx(xf.m32, 4.0, 1e-12)
+
+    // Verify row-vector composition: apply(scale) then apply(translate) == apply(compose(scale, translate))
+    let s: Transform3D = Transform3D.scale(2.0, 3.0, 4.0)
+    let tr: Transform3D = Transform3D.translation(10.0, 20.0, 30.0)
+    let comp: Transform3D = Transform3D.compose(s, tr)
+    let p: Vertex = Vertex { x: 1.5, y: -2.0, z: 0.5 }
+    let step_by_step: Vertex = tr.apply_vertex(s.apply_vertex(p))
+    let combined: Vertex = comp.apply_vertex(p)
+    assert approx(combined.x, step_by_step.x, 1e-12)
+    assert approx(combined.y, step_by_step.y, 1e-12)
+    assert approx(combined.z, step_by_step.z, 1e-12)
+    assert approx(combined.x, 13.0, 1e-12)
+    assert approx(combined.y, 14.0, 1e-12)
+    assert approx(combined.z, 32.0, 1e-12)
+
+    // Reject wrong count or non-finite values
+    let short_xf: Result<Transform3D, ThreeMfError> = try parse_transform_bytes("1 0 0 0 1 0 0 0 1 0 0", 0u64)
+    assert short_xf is .Err(.InvalidTransform { .. })
+    let extra_xf: Result<Transform3D, ThreeMfError> = try parse_transform_bytes("1 0 0 0 1 0 0 0 1 0 0 0 9", 0u64)
+    assert extra_xf is .Err(.InvalidTransform { .. })
+    let nan_xf: Result<Transform3D, ThreeMfError> = try parse_transform_bytes("NaN 0 0 0 1 0 0 0 1 0 0 0", 0u64)
+    assert nan_xf is .Err(.InvalidTransform { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Upstream `hannobraun/3mf-rs` Parity Tests
+// ---------------------------------------------------------------------------
+
+test "upstream_3mf_rs_roundtrip_single_triangle_mesh" {
+    let mesh: Mesh = Mesh {
+        vertices: [
+            Vertex { x: 0.0, y: 0.0, z: 0.0 },
+            Vertex { x: 0.0, y: 2.0, z: 0.0 },
+            Vertex { x: 0.0, y: 1.0, z: 1.0 },
+        ],
+        triangles: [
+            Triangle.new(0u32, 1u32, 2u32),
+        ],
+    }
+    let archive: Vec<u8> = write_mesh_3mf(move mesh)?
+    let models: Vec<Model> = read_models(archive.view_of())?
+    assert models.len() == 1u64
+    assert models[0u64].unit == .Millimeter
+    assert models[0u64].objects.len() == 1u64
+    assert models[0u64].build_items.len() == 1u64
+    let .Some(rm) = models[0u64].objects[0u64].mesh else { assert false; return }
+    assert rm.vertices.len() == 3u64
+    assert rm.triangles.len() == 1u64
+    assert rm.vertices[1u64].y == 2.0
+    assert rm.vertices[2u64].z == 1.0
+    assert rm.triangles[0u64] == Triangle.new(0u32, 1u32, 2u32)
+}
+
+test "upstream_3mf_rs_components_and_metadatagroup" {
+    let xml: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<model unit="inch" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+  <resources>
+    <object id="2" name="Part 2" type="model" p:UUID="5690f40c-430c-479f-b804-29081051c247" pid="1" pindex="0">
+      <metadatagroup>
+        <metadata name="customXMLNS0:PTC_onshape_metadata" type="entity_type">Body</metadata>
+      </metadatagroup>
+      <mesh>
+        <vertices>
+          <vertex x="0.14470075" y="-0.02387521" z="-0.09085463" />
+          <vertex x="0.14421695" y="-0.02435900" z="-0.09359834" />
+          <vertex x="0.14147323" y="-0.02387521" z="-0.09085463" />
+        </vertices>
+        <triangles>
+          <triangle v1="0" v2="1" v3="2" />
+        </triangles>
+      </mesh>
+    </object>
+    <object id="1">
+      <components>
+        <component objectid="2" transform="0.0393701 0 0 0 0.0393701 0 0 0 0.0393701 0 0 0" />
+        <component objectid="2" transform="0.0393701 0 0 0 0.0393701 0 0 0 0.0393701 1 2 3" />
+      </components>
+    </object>
+  </resources>
+  <build>
+    <item objectid="1" />
+  </build>
+</model>
+"""
+
+    let m: Model = parse_model_xml(xml, ThreeMfLimits.default())?
+    assert m.unit == .Inch
+    assert m.xml_lang == .Some("en-US")
+    assert m.objects.len() == 2u64
+    assert m.objects[0u64].id == 2u32
+    assert m.objects[0u64].name == .Some("Part 2")
+    assert m.objects[0u64].uuid == .Some("5690f40c-430c-479f-b804-29081051c247")
+    assert m.objects[0u64].metadata.len() == 1u64
+    assert m.objects[0u64].metadata[0u64].name == "customXMLNS0:PTC_onshape_metadata"
+    assert m.objects[0u64].metadata[0u64].meta_type == .Some("entity_type")
+    assert m.objects[0u64].metadata[0u64].value == "Body"
+    assert m.objects[1u64].components.len() == 2u64
+    let .Some(tx0) = m.objects[1u64].components[0u64].transform else { assert false; return }
+    assert approx(tx0.m00, 0.0393701, 1e-12)
+    let .Some(tx1) = m.objects[1u64].components[1u64].transform else { assert false; return }
+    assert tx1.m30 == 1.0 && tx1.m31 == 2.0 && tx1.m32 == 3.0
+}
+
+// ---------------------------------------------------------------------------
+// 3. Full Core Spec v1.2.3 + Materials + Production Round-Trip (Deflate & Stored)
+// ---------------------------------------------------------------------------
+
+test "full_model_roundtrip_deflate_and_stored_with_materials_and_metadata" {
+    let model: Model = Model.new()
+    model.unit = .Millimeter
+    model.xml_lang = .Some("en-US")
+    model.metadata.push(MetadataEntry { name: "Title", value: "Gear & Bracket <v1>", preserve: true })
+    model.metadata.push(MetadataEntry { name: "Designer", value: "CAD Studio \"Pro\"", preserve: false })
+    model.metadata.push(MetadataEntry { name: "Application", value: "threemf_cad 0.1.0", preserve: false })
+    model.metadata.push(MetadataEntry { name: "CreationDate", value: "2026-12-31", preserve: false })
+
+    let bm: BaseMaterialsGroup = BaseMaterialsGroup {
+        id: 1u32,
+        materials: [
+            BaseMaterial { name: "PLA Matte Black", display_color: "#202020", rgba: ColorRgba { r: 32u8, g: 32u8, b: 32u8, a: 255u8 } },
+            BaseMaterial { name: "PETG Clear Orange", display_color: "#FF6600CC", rgba: ColorRgba { r: 255u8, g: 102u8, b: 0u8, a: 204u8 } },
+        ],
+    }
+    model.base_materials.push(move bm)
+
+    let box_mesh: Mesh = make_box_mesh(10.0, 20.0, 5.0)
+    // Add per-triangle material overrides on triangle 0
+    box_mesh.triangles[0u64].pid = .Some(1u32)
+    box_mesh.triangles[0u64].p1 = .Some(0u32)
+    box_mesh.triangles[0u64].p2 = .Some(1u32)
+    box_mesh.triangles[0u64].p3 = .Some(0u32)
+
+    model.objects.push(Object {
+        id: 2u32,
+        object_type: .Model,
+        name: .Some("Base Plate"),
+        part_number: .Some("BP-001"),
+        pid: .Some(1u32),
+        pindex: .Some(0u32),
+        mesh: .Some(move box_mesh),
+    })
+
+    let asm_comps: Vec<Component> = [
+        Component { object_id: 2u32, transform: .Some(Transform3D.translation(0.0, 0.0, 0.0)) },
+        Component { object_id: 2u32, transform: .Some(Transform3D.translation(15.0, 0.0, 0.0)) },
+    ]
+    model.objects.push(Object {
+        id: 3u32,
+        object_type: .Model,
+        name: .Some("Dual Plate Assembly"),
+        components: move asm_comps,
+    })
+
+    model.build_items.push(BuildItem {
+        object_id: 3u32,
+        transform: .Some(Transform3D.translation(5.0, 10.0, 0.0)),
+        part_number: .Some("ASM-100"),
+    })
+
+    // Test both Deflate (Core Spec bare basematerials) and Stored (m:basematerials prefix)
+    let opts_deflate: WriteOptions = WriteOptions.default()
+    let bytes_deflate: Vec<u8> = write_3mf_with_options(model, opts_deflate)?
+
+    let opts_stored: WriteOptions = WriteOptions {
+        compress: false,
+        compression_level: 0u8,
+        model_path: "3D/model.model",
+        use_material_prefix: true,
+        pretty: true,
+    }
+    let bytes_stored: Vec<u8> = write_3mf_with_options(model, opts_stored)?
+    assert bytes_deflate.len() < bytes_stored.len()
+
+    let pkg1: ThreeMfPackage = read_package(bytes_deflate.view_of())?
+    assert pkg1.primary_model_path == "3D/3dmodel.model"
+    assert pkg1.content_types.len() == 2u64
+    assert pkg1.relationships.len() == 1u64
+    assert pkg1.models.len() == 1u64
+
+    let m1: Model = read_and_validate_primary_model(bytes_deflate.view_of(), ThreeMfLimits.default())?
+    let m2: Model = read_and_validate_primary_model(bytes_stored.view_of(), ThreeMfLimits.default())?
+
+    assert m1.metadata_value("Title") == .Some("Gear & Bracket <v1>")
+    assert m1.metadata_value("Designer") == .Some("CAD Studio \"Pro\"")
+    assert m1.metadata[0u64].preserve
+    assert m1.base_materials.len() == 1u64
+    assert m2.base_materials.len() == 1u64
+    assert m1.base_materials[0u64].materials.len() == 2u64
+    assert m2.base_materials[0u64].materials[1u64].rgba == ColorRgba { r: 255u8, g: 102u8, b: 0u8, a: 204u8 }
+
+    // Geometry verification across build graph (two 10x20x5 boxes translated by (5,10,0) and (20,10,0))
+    let stats: ModelSummary = model_build_stats(m1, ThreeMfLimits.default())?
+    assert stats.object_count == 2u64
+    assert stats.mesh_object_count == 1u64
+    assert stats.component_object_count == 1u64
+    assert stats.total_vertices == 8u64
+    assert stats.total_triangles == 12u64
+    assert stats.total_components == 2u64
+    assert stats.build_item_count == 1u64
+    assert stats.aabb.valid
+    assert approx(stats.aabb.min_x, 5.0, 1e-9)
+    assert approx(stats.aabb.max_x, 30.0, 1e-9)
+    assert approx(stats.aabb.min_y, 10.0, 1e-9)
+    assert approx(stats.aabb.max_y, 30.0, 1e-9)
+    assert approx(stats.aabb.min_z, 0.0, 1e-9)
+    assert approx(stats.aabb.max_z, 5.0, 1e-9)
+    // Volume = 2 * (10 * 20 * 5) = 2000; Surface area = 2 * 2*(200 + 100 + 50) = 1400
+    assert approx(stats.total_signed_volume, 2000.0, 1e-9)
+    assert approx(stats.total_surface_area, 1400.0, 1e-9)
+}
+
+test "production_extension_multi_model_package_roundtrip" {
+    let sub: Model = Model.new()
+    sub.objects.push(Object {
+        id: 10u32,
+        name: .Some("SubPart"),
+        uuid: .Some("11111111-2222-3333-4444-555555555555"),
+        mesh: .Some(make_box_mesh(2.0, 2.0, 2.0)),
+    })
+
+    let root: Model = Model.new()
+    root.build_uuid = .Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    root.objects.push(Object {
+        id: 1u32,
+        components: [
+            Component {
+                object_id: 10u32,
+                path: .Some("/3D/Objects/subpart.model"),
+                uuid: .Some("66666666-7777-8888-9999-000000000000"),
+                transform: .Some(Transform3D.translation(1.0, 2.0, 3.0)),
+            },
+        ],
+    })
+    root.build_items.push(BuildItem {
+        object_id: 1u32,
+        uuid: .Some("ffffffff-0000-1111-2222-333333333333"),
+    })
+
+    let w: ThreeMfWriter = ThreeMfWriter.new(move root)
+    w.add_sub_model("3D/Objects/subpart.model", move sub)
+    let archive: Vec<u8> = w.finish()?
+
+    let pkg: ThreeMfPackage = read_package(archive.view_of())?
+    assert pkg.primary_model_path == "3D/3dmodel.model"
+    assert pkg.models.len() == 2u64
+    assert pkg.models[0u64].path == "3D/3dmodel.model"
+    assert pkg.models[1u64].path == "3D/Objects/subpart.model"
+    assert pkg.models[0u64].model.build_uuid == .Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    assert pkg.models[0u64].model.objects[0u64].components[0u64].path == .Some("/3D/Objects/subpart.model")
+    assert pkg.models[1u64].model.objects[0u64].id == 10u32
+    validate_model(pkg.models[0u64].model, ThreeMfLimits.default())?
+    validate_model(pkg.models[1u64].model, ThreeMfLimits.default())?
+}
+
+// ---------------------------------------------------------------------------
+// 4. OPC Path Normalization & Relationship Resolution
+// ---------------------------------------------------------------------------
+
+test "opc_path_normalization_and_relative_target_resolution" {
+    assert opc_normalize_path("/3D/3dmodel.model") == "3D/3dmodel.model"
+    assert opc_normalize_path("\\3D\\Objects\\..\\3dmodel.model") == "3D/3dmodel.model"
+    assert opc_normalize_path("3D/./Objects/part.model") == "3D/Objects/part.model"
+    assert opc_resolve_target("3D/3dmodel.model", "Objects/sub.model") == "3D/Objects/sub.model"
+    assert opc_resolve_target("3D/3dmodel.model", "/3D/Objects/sub.model") == "3D/Objects/sub.model"
+    assert opc_resolve_target("3D/Sub/a.model", "../Objects/b.model") == "3D/Objects/b.model"
+    assert opc_path_eq_ignore_ascii_case("/3d/3DModel.MODEL", "3D\\3dmodel.model")
+    assert is_model_entry_name("3D/3dmodel.model")
+    assert is_model_entry_name("3D/PART.MODEL")
+    assert !is_model_entry_name("3D/model.xml")
+}
+
+// ---------------------------------------------------------------------------
+// 5. XML Edge Cases (BOM, Comments, PIs, CDATA, Entities, Unknown Extensions, XXE)
+// ---------------------------------------------------------------------------
+
+test "xml_bom_comments_cdata_entities_and_unknown_extensions" {
+    let raw_xml: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_xml.push_byte(0xEFu8)
+    raw_xml.push_byte(0xBBu8)
+    raw_xml.push_byte(0xBFu8)
+    raw_xml.push_str("<?xml version='1.0' encoding='utf-8'?>\n")
+    raw_xml.push_str("<!-- Leading comment -->\n")
+    raw_xml.push_str("<model unit='centimeter' xmlns='http://schemas.microsoft.com/3dmanufacturing/core/2015/02'>\n")
+    raw_xml.push_str("  <metadata name='Note'>A &amp; B &lt; &#65; &#x42; <![CDATA[<raw & exact>]]></metadata>\n")
+    raw_xml.push_str("  <resources>\n")
+    raw_xml.push_str("    <m:colorgroup id='99'><m:color color='#FFFFFFFF'/></m:colorgroup>\n")
+    raw_xml.push_str("    <object id='1' type='surface'>\n")
+    raw_xml.push_str("      <mesh>\n")
+    raw_xml.push_str("        <!-- vertex comment -->\n")
+    raw_xml.push_str("        <vertices>\n")
+    raw_xml.push_str("          <vertex z='0' y='0' x='0'></vertex>\n")
+    raw_xml.push_str("          <vertex x='+1.5e1' y='0' z='0'/>\n")
+    raw_xml.push_str("          <vertex x='0' y='2.0E+1' z='0'/>\n")
+    raw_xml.push_str("        </vertices>\n")
+    raw_xml.push_str("        <triangles>\n")
+    raw_xml.push_str("          <triangle v3='2' v1='0' v2='1'/>\n")
+    raw_xml.push_str("        </triangles>\n")
+    raw_xml.push_str("      </mesh>\n")
+    raw_xml.push_str("    </object>\n")
+    raw_xml.push_str("  </resources>\n")
+    raw_xml.push_str("  <build><item objectid='1'><metadatagroup><metadata name='slot'>1</metadata></metadatagroup></item></build>\n")
+    raw_xml.push_str("</model>")
+
+    let m: Model = parse_model_xml(raw_xml.view_of(), ThreeMfLimits.default())?
+    assert m.unit == .Centimeter
+    assert m.metadata_value("Note") == .Some("A & B < A B <raw & exact>")
+    assert m.objects.len() == 1u64
+    assert m.objects[0u64].object_type == .Surface
+    assert m.build_items[0u64].metadata.len() == 1u64
+    assert m.build_items[0u64].metadata[0u64].value == "1"
+    let .Some(mesh) = m.objects[0u64].mesh else { assert false; return }
+    assert approx(mesh.vertices[1u64].x, 15.0, 1e-12)
+    assert approx(mesh.vertices[2u64].y, 20.0, 1e-12)
+    assert approx(mesh_surface_area(mesh, Transform3D.identity()), 150.0, 1e-9)
+}
+
+test "xml_rejects_doctype_xxe_and_malformed_markup" {
+    let xxe: str = "<?xml version=\"1.0\"?><!DOCTYPE model [<!ENTITY x \"boom\">]><model><resources/><build/></model>"
+    let r1: Result<Model, ThreeMfError> = try parse_model_xml(xxe, ThreeMfLimits.default())
+    assert r1 is .Err(.XmlMalformed { .. })
+
+    let unclosed: str = "<model><resources><object id=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/></vertices></mesh>"
+    let r2: Result<Model, ThreeMfError> = try parse_model_xml(unclosed, ThreeMfLimits.default())
+    assert r2 is .Err(.XmlMalformed { .. })
+
+    let bad_root: str = "<notmodel/>"
+    let r3: Result<Model, ThreeMfError> = try parse_model_xml(bad_root, ThreeMfLimits.default())
+    assert r3 is .Err(.MissingModelRoot)
+
+    let nan_vert: str = "<model><resources><object id=\"1\"><mesh><vertices><vertex x=\"NaN\" y=\"0\" z=\"0\"/></vertices><triangles/></mesh></object></resources><build/></model>"
+    let r4: Result<Model, ThreeMfError> = try parse_model_xml(nan_vert, ThreeMfLimits.default())
+    assert r4 is .Err(.InvalidFloat { .. })
+
+    let missing_z: str = "<model><resources><object id=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\"/></vertices><triangles/></mesh></object></resources><build/></model>"
+    let r5: Result<Model, ThreeMfError> = try parse_model_xml(missing_z, ThreeMfLimits.default())
+    assert r5 is .Err(.MissingAttribute { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 6. Structural Validation Tests (Indices, Degeneracy, Cycles, Materials, Limits)
+// ---------------------------------------------------------------------------
+
+test "validate_rejects_out_of_bounds_and_degenerate_triangles" {
+    let m_oob: Model = Model.new()
+    m_oob.objects.push(Object {
+        id: 1u32,
+        mesh: .Some(Mesh {
+            vertices: [
+                Vertex { x: 0.0, y: 0.0, z: 0.0 },
+                Vertex { x: 1.0, y: 0.0, z: 0.0 },
+                Vertex { x: 0.0, y: 1.0, z: 0.0 },
+            ],
+            triangles: [Triangle.new(0u32, 1u32, 3u32)],
+        }),
+    })
+    let r1: Result<(), ThreeMfError> = try validate_model(m_oob, ThreeMfLimits.default())
+    assert r1 is .Err(.VertexIndexOutOfBounds { object_id: 1u32, vertex_index: 3u32, .. })
+
+    let m_deg: Model = Model.new()
+    m_deg.objects.push(Object {
+        id: 1u32,
+        mesh: .Some(Mesh {
+            vertices: [
+                Vertex { x: 0.0, y: 0.0, z: 0.0 },
+                Vertex { x: 1.0, y: 0.0, z: 0.0 },
+                Vertex { x: 0.0, y: 1.0, z: 0.0 },
+            ],
+            triangles: [Triangle.new(0u32, 1u32, 1u32)],
+        }),
+    })
+    let r2: Result<(), ThreeMfError> = try validate_model(m_deg, ThreeMfLimits.default())
+    assert r2 is .Err(.DegenerateTriangle { object_id: 1u32, triangle_index: 0u64 })
+}
+
+test "validate_detects_component_cycles_and_depth_limit" {
+    // Direct cycle: 1 -> 2 -> 1
+    let m_cyc: Model = Model.new()
+    m_cyc.objects.push(Object { id: 1u32, components: [Component { object_id: 2u32 }] })
+    m_cyc.objects.push(Object { id: 2u32, components: [Component { object_id: 1u32 }] })
+    let r1: Result<(), ThreeMfError> = try validate_model(m_cyc, ThreeMfLimits.default())
+    assert r1 is .Err(.ComponentCycle { .. })
+
+    // Self cycle: 5 -> 5
+    let m_self: Model = Model.new()
+    m_self.objects.push(Object { id: 5u32, components: [Component { object_id: 5u32 }] })
+    let r2: Result<(), ThreeMfError> = try validate_model(m_self, ThreeMfLimits.default())
+    assert r2 is .Err(.ComponentCycle { object_id: 5u32 })
+
+    // Acyclic chain exceeding max_component_depth = 2: 1 -> 2 -> 3 -> 4
+    let m_deep: Model = Model.new()
+    m_deep.objects.push(Object { id: 4u32, mesh: .Some(make_box_mesh(1.0, 1.0, 1.0)) })
+    m_deep.objects.push(Object { id: 3u32, components: [Component { object_id: 4u32 }] })
+    m_deep.objects.push(Object { id: 2u32, components: [Component { object_id: 3u32 }] })
+    m_deep.objects.push(Object { id: 1u32, components: [Component { object_id: 2u32 }] })
+    let tight: ThreeMfLimits = ThreeMfLimits { max_component_depth: 2u32 }
+    let r3: Result<(), ThreeMfError> = try validate_model(m_deep, tight)
+    assert r3 is .Err(.ComponentDepthExceeded { limit: 2u32, .. })
+
+    // Passes when max_component_depth = 3
+    let ok_lim: ThreeMfLimits = ThreeMfLimits { max_component_depth: 3u32 }
+    validate_model(m_deep, ok_lim)?
+}
+
+test "validate_checks_resource_ids_materials_and_build_refs" {
+    // Duplicate resource ID between basematerials and object
+    let m_dup: Model = Model.new()
+    m_dup.base_materials.push(BaseMaterialsGroup { id: 1u32, materials: [] })
+    m_dup.objects.push(Object { id: 1u32, mesh: .Some(Mesh.new()) })
+    let r1: Result<(), ThreeMfError> = try validate_model(m_dup, ThreeMfLimits.default())
+    assert r1 is .Err(.InvalidResourceId { id: 1u32 })
+
+    // Missing material pid
+    let m_mpid: Model = Model.new()
+    m_mpid.objects.push(Object { id: 2u32, pid: .Some(99u32), mesh: .Some(Mesh.new()) })
+    let r2: Result<(), ThreeMfError> = try validate_model(m_mpid, ThreeMfLimits.default())
+    assert r2 is .Err(.MissingMaterial { pid: 99u32 })
+
+    // Material pindex out of bounds
+    let m_pidx: Model = Model.new()
+    m_pidx.base_materials.push(BaseMaterialsGroup {
+        id: 1u32,
+        materials: [BaseMaterial { name: "Red", display_color: "#FF0000", rgba: ColorRgba { r: 255u8, g: 0u8, b: 0u8, a: 255u8 } }],
+    })
+    m_pidx.objects.push(Object { id: 2u32, pid: .Some(1u32), pindex: .Some(1u32), mesh: .Some(Mesh.new()) })
+    let r3: Result<(), ThreeMfError> = try validate_model(m_pidx, ThreeMfLimits.default())
+    assert r3 is .Err(.MaterialIndexOutOfBounds { pid: 1u32, index: 1u32, len: 1u64 })
+
+    // Missing build target object
+    let m_build: Model = Model.new()
+    m_build.build_items.push(BuildItem { object_id: 42u32 })
+    let r4: Result<(), ThreeMfError> = try validate_model(m_build, ThreeMfLimits.default())
+    assert r4 is .Err(.MissingObject { id: 42u32 })
+
+    // Object with both mesh and components
+    let m_both: Model = Model.new()
+    m_both.objects.push(Object { id: 1u32, mesh: .Some(Mesh.new()) })
+    m_both.objects.push(Object {
+        id: 2u32,
+        mesh: .Some(Mesh.new()),
+        components: [Component { object_id: 1u32 }],
+    })
+    let r5: Result<(), ThreeMfError> = try validate_model(m_both, ThreeMfLimits.default())
+    assert r5 is .Err(.InvalidObjectContent { object_id: 2u32 })
+}
+
+// ---------------------------------------------------------------------------
+// 7. ZIP / OPC Security & Anti-Zip-Bomb Tests
+// ---------------------------------------------------------------------------
+
+test "zip_crc_tamper_and_uncompressed_limit_rejection" {
+    let archive: Vec<u8> = write_mesh_3mf(make_box_mesh(4.0, 4.0, 4.0))?
+
+    // Anti-zip-bomb limit rejection
+    let tiny_lim: ThreeMfLimits = ThreeMfLimits { max_uncompressed_bytes: 64u64 }
+    let r_bomb: Result<Vec<Model>, ThreeMfError> = try read_models_with_limits(archive.view_of(), tiny_lim)
+    assert r_bomb is .Err(.ZipUncompressedTooLarge { .. })
+
+    // Archive byte size limit
+    let tiny_arch: ThreeMfLimits = ThreeMfLimits { max_archive_bytes: 32u64 }
+    let r_arch: Result<Vec<Model>, ThreeMfError> = try read_models_with_limits(archive.view_of(), tiny_arch)
+    assert r_arch is .Err(.ArchiveTooLarge { .. })
+
+    // Corrupt a byte inside the Stored entry payload and verify ZipCrcMismatch
+    let stored_opts: WriteOptions = WriteOptions { compress: false }
+    let model: Model = Model.new()
+    model.objects.push(Object { id: 1u32, mesh: .Some(make_box_mesh(1.0, 1.0, 1.0)) })
+    model.build_items.push(BuildItem { object_id: 1u32 })
+    let stored: Vec<u8> = write_3mf_with_options(model, stored_opts)?
+    let view: OpcZipView = OpcZipView.parse(stored.view_of(), ThreeMfLimits.default())?
+    let .Some(me) = view.find_entry("3D/3dmodel.model") else { assert false; return }
+    let corrupt_off: u64 = me.local_end - 4u64
+    stored[corrupt_off] = stored[corrupt_off] ^ 0xFFu8
+    let r_crc: Result<Vec<Model>, ThreeMfError> = try read_models(stored.view_of())
+    assert r_crc is .Err(.ZipCrcMismatch { .. })
+}
+
+test "zip_missing_model_and_xml_limits" {
+    let zb: ZipBuilder = ZipBuilder.new()
+    zb.add_entry("readme.txt", "hello", false, 0u8)?
+    let no_model_zip: Vec<u8> = zb.finish()?
+    let r1: Result<Vec<Model>, ThreeMfError> = try read_models(no_model_zip.view_of())
+    assert r1 is .Err(.MissingModel)
+
+    // Vertex count limit enforced during XML streaming parse
+    let archive: Vec<u8> = write_mesh_3mf(make_box_mesh(2.0, 2.0, 2.0))?
+    let low_v: ThreeMfLimits = ThreeMfLimits { max_vertices: 4u64 }
+    let r2: Result<Vec<Model>, ThreeMfError> = try read_models_with_limits(archive.view_of(), low_v)
+    assert r2 is .Err(.LimitExceeded { limit: 4u64 })
+
+    // Triangle count limit enforced during XML streaming parse
+    let low_t: ThreeMfLimits = ThreeMfLimits { max_triangles: 6u64 }
+    let r3: Result<Vec<Model>, ThreeMfError> = try read_models_with_limits(archive.view_of(), low_t)
+    assert r3 is .Err(.LimitExceeded { limit: 6u64 })
+}
+
+test "zip_rejects_encrypted_and_unsupported_compression" {
+    let zb: ZipBuilder = ZipBuilder.new()
+    zb.add_entry("3D/3dmodel.model", "<model><resources/><build/></model>", false, 0u8)?
+    let raw: Vec<u8> = zb.finish()?
+
+    // Set encrypted flag (bit 0) in central directory entry (locate SIG_CENTRAL)
+    let view: OpcZipView = OpcZipView.parse(raw.view_of(), ThreeMfLimits.default())?
+    let cd_off: u64 = view.cd_offset
+    let enc: Vec<u8> = raw.clone()
+    enc[cd_off + 8u64] = enc[cd_off + 8u64] | 0x01u8
+    let r_enc: Result<OpcZipView, ThreeMfError> = try OpcZipView.parse(enc.view_of(), ThreeMfLimits.default())
+    assert r_enc is .Err(.ZipUnsupportedFeature { .. })
+
+    // Set unsupported compression method (14 = LZMA) in central directory
+    let lzma: Vec<u8> = raw.clone()
+    lzma[cd_off + 10u64] = 14u8
+    let r_lzma: Result<OpcZipView, ThreeMfError> = try OpcZipView.parse(lzma.view_of(), ThreeMfLimits.default())
+    assert r_lzma is .Err(.ZipUnsupportedMethod { method: 14u16 })
+}
+
+// ---------------------------------------------------------------------------
+// 8. Geometry Analytics: Reflection, Scaling, Tetrahedron, Empty Mesh
+// ---------------------------------------------------------------------------
+
+test "geometry_reflection_flips_signed_volume_keeps_positive_area" {
+    let box_m: Mesh = make_box_mesh(3.0, 4.0, 5.0)
+    let st_pos: MeshStats = mesh_stats(box_m, Transform3D.identity())
+    assert approx(st_pos.signed_volume, 60.0, 1e-9)
+    assert approx(st_pos.surface_area, 94.0, 1e-9)
+
+    // Mirror across X axis (det = -1)
+    let mirror: Transform3D = Transform3D.scale(-1.0, 1.0, 1.0)
+    assert approx(mirror.determinant(), -1.0, 1e-12)
+    let st_neg: MeshStats = mesh_stats(box_m, mirror)
+    assert approx(st_neg.signed_volume, -60.0, 1e-9)
+    assert approx(st_neg.surface_area, 94.0, 1e-9)
+    assert approx(st_neg.aabb.min_x, -3.0, 1e-9)
+    assert approx(st_neg.aabb.max_x, 0.0, 1e-9)
+    assert approx(st_neg.aabb.center().x, -1.5, 1e-9)
+
+    // Non-uniform scale (2, 3, 4) multiplies volume by 24
+    let sc: Transform3D = Transform3D.scale(2.0, 3.0, 4.0)
+    assert approx(mesh_signed_volume(box_m, sc), 60.0 * 24.0, 1e-9)
+    assert approx(mesh_aabb(box_m, sc).size_z(), 20.0, 1e-9)
+}
+
+test "geometry_regular_tetrahedron_volume_and_empty_mesh" {
+    // Right tetrahedron with legs (6, 4, 3): volume = (6*4*3)/6 = 12.0
+    let tet: Mesh = Mesh {
+        vertices: [
+            Vertex { x: 0.0, y: 0.0, z: 0.0 },
+            Vertex { x: 6.0, y: 0.0, z: 0.0 },
+            Vertex { x: 0.0, y: 4.0, z: 0.0 },
+            Vertex { x: 0.0, y: 0.0, z: 3.0 },
+        ],
+        triangles: [
+            Triangle.new(0u32, 2u32, 1u32),
+            Triangle.new(0u32, 1u32, 3u32),
+            Triangle.new(0u32, 3u32, 2u32),
+            Triangle.new(1u32, 2u32, 3u32),
+        ],
+    }
+    let st: MeshStats = mesh_stats(tet, Transform3D.identity())
+    assert approx(st.signed_volume, 12.0, 1e-9)
+    // Faces: 12 + 9 + 6 + sqrt(36*16 + 36*9 + 16*9)/2 = 27 + sqrt(1044)/2
+    let hyp_face: f64 = 1044.0f64.sqrt() * 0.5
+    assert approx(st.surface_area, 27.0 + hyp_face, 1e-9)
+
+    let empty: Mesh = Mesh.new()
+    let est: MeshStats = mesh_stats(empty, Transform3D.identity())
+    assert !est.aabb.valid
+    assert est.aabb.size_x() == 0.0
+    assert est.signed_volume == 0.0
+    assert est.surface_area == 0.0
+}
+
+// ---------------------------------------------------------------------------
+// 9. Streaming Scanner vs Full Parser Parity
+// ---------------------------------------------------------------------------
+
+test "streaming_summary_matches_full_parser_counts_and_local_aabb" {
+    let model: Model = Model.new()
+    model.unit = .Meter
+    model.metadata.push(MetadataEntry { name: "Title", value: "Scanner Check" })
+    model.base_materials.push(BaseMaterialsGroup {
+        id: 1u32,
+        materials: [
+            BaseMaterial { name: "Steel", display_color: "#808080", rgba: ColorRgba { r: 128u8, g: 128u8, b: 128u8, a: 255u8 } },
+        ],
+    })
+    model.objects.push(Object { id: 2u32, mesh: .Some(make_box_mesh(5.0, 7.0, 9.0)) })
+    model.objects.push(Object { id: 3u32, components: [Component { object_id: 2u32, transform: .Some(Transform3D.translation(1.0, 0.0, 0.0)) }] })
+    model.build_items.push(BuildItem { object_id: 3u32 })
+
+    let archive: Vec<u8> = write_3mf(model)?
+    let scratch: OpcScratch = OpcScratch.new()
+    let xml_buf: Vec<u8> = Vec.with_capacity_u8(8192u64)
+    let sum: ModelSummary = scan_3mf_summary(archive.view_of(), ThreeMfLimits.default(), mut scratch, mut xml_buf)?
+    let full: ModelSummary = model_build_stats(read_primary_model(archive.view_of())?, ThreeMfLimits.default())?
+
+    assert sum.unit == full.unit
+    assert sum.metadata_count == full.metadata_count
+    assert sum.base_material_groups == full.base_material_groups
+    assert sum.base_materials == full.base_materials
+    assert sum.object_count == full.object_count
+    assert sum.mesh_object_count == full.mesh_object_count
+    assert sum.component_object_count == full.component_object_count
+    assert sum.total_vertices == full.total_vertices
+    assert sum.total_triangles == full.total_triangles
+    assert sum.total_components == full.total_components
+    assert sum.build_item_count == full.build_item_count
+    assert sum.aabb.valid
+    assert approx(sum.aabb.max_x, 5.0, 1e-12)
+    assert approx(sum.aabb.max_y, 7.0, 1e-12)
+    assert approx(sum.aabb.max_z, 9.0, 1e-12)
+}
+
+test "streaming_summary_rejects_bad_triangle_indices_and_degeneracy" {
+    let bad_oob: str = "<model><resources><object id=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/></vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"9\"/></triangles></mesh></object></resources><build/></model>"
+    let r1: Result<ModelSummary, ThreeMfError> = try scan_model_xml_summary(bad_oob, ThreeMfLimits.default())
+    assert r1 is .Err(.VertexIndexOutOfBounds { vertex_index: 9u32, .. })
+
+    let bad_deg: str = "<model><resources><object id=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/></vertices><triangles><triangle v1=\"2\" v2=\"1\" v3=\"2\"/></triangles></mesh></object></resources><build/></model>"
+    let r2: Result<ModelSummary, ThreeMfError> = try scan_model_xml_summary(bad_deg, ThreeMfLimits.default())
+    assert r2 is .Err(.DegenerateTriangle { .. })
+}
+
+test "writer_determinism_identical_bytes" {
+    let m: Model = Model.new()
+    m.metadata.push(MetadataEntry { name: "Title", value: "Deterministic Cube" })
+    m.objects.push(Object { id: 1u32, mesh: .Some(make_box_mesh(10.0, 10.0, 10.0)) })
+    m.build_items.push(BuildItem { object_id: 1u32 })
+
+    let a: Vec<u8> = write_3mf(m)?
+    let b: Vec<u8> = write_3mf(m)?
+    assert std.bytes.eq(a.view_of(), b.view_of())
+}
+
+test "opc_content_types_and_rels_parsing" {
+    let ct_xml: str = """
+<?xml version="1.0" encoding="utf-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+  <Override PartName="/3D/3dmodel.model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+</Types>
+"""
+    let cts: Vec<OpcContentType> = parse_content_types_xml(ct_xml, ThreeMfLimits.default())?
+    assert cts.len() == 3u64
+    assert !cts[0u64].is_override && cts[0u64].key == "rels"
+    assert cts[2u64].is_override && cts[2u64].key == "/3D/3dmodel.model"
+
+    let rels_xml: str = """
+<?xml version="1.0" encoding="utf-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel" Target="/3D/custom.model"/>
+</Relationships>
+"""
+    let rels: Vec<OpcRel> = parse_rels_xml(rels_xml, ThreeMfLimits.default())?
+    assert rels.len() == 1u64
+    assert rels[0u64].id == "rel0"
+    assert rels[0u64].target == "/3D/custom.model"
+}
+
+test "large_multi_object_grid_mesh_roundtrip_and_volume" {
+    // 10x10x10 unit subdivided cube grid -> 1000 boxes? Keep compact for VM: 4x4 grid of 16 stacked boxes
+    let model: Model = Model.new()
+    let base_box: Mesh = make_box_mesh(2.5, 2.5, 2.5)
+    model.objects.push(Object { id: 1u32, name: .Some("Voxel"), mesh: .Some(move base_box) })
+    let comps: Vec<Component> = Vec.new<Component>()
+    let ix: u64 = 0u64
+    while ix < 4u64 {
+        let iy: u64 = 0u64
+        while iy < 4u64 {
+            comps.push(Component {
+                object_id: 1u32,
+                transform: .Some(Transform3D.translation(ix.to_f64() * 2.5, iy.to_f64() * 2.5, 0.0)),
+            })
+            iy += 1u64
+        }
+        ix += 1u64
+    }
+    model.objects.push(Object { id: 2u32, name: .Some("Plate4x4"), components: move comps })
+    model.build_items.push(BuildItem { object_id: 2u32 })
+
+    let archive: Vec<u8> = write_3mf(model)?
+    let parsed: Model = read_and_validate_primary_model(archive.view_of(), ThreeMfLimits.default())?
+    let st: ModelSummary = model_build_stats(parsed, ThreeMfLimits.default())?
+    // 16 cubes of 2.5^3 = 15.625 => total volume = 250.0
+    assert approx(st.total_signed_volume, 250.0, 1e-9)
+    assert approx(st.aabb.size_x(), 10.0, 1e-9)
+    assert approx(st.aabb.size_y(), 10.0, 1e-9)
+    assert approx(st.aabb.size_z(), 2.5, 1e-9)
+}
+
+test "all_six_units_roundtrip" {
+    let units: [Unit; 6] = [.Micron, .Millimeter, .Centimeter, .Inch, .Foot, .Meter]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let m: Model = Model.new()
+        m.unit = units[i]
+        m.objects.push(Object { id: 1u32, mesh: .Some(make_box_mesh(1.0, 1.0, 1.0)) })
+        m.build_items.push(BuildItem { object_id: 1u32 })
+        let bytes: Vec<u8> = write_3mf(m)?
+        let got: Model = read_primary_model(bytes.view_of())?
+        assert got.unit == units[i]
+        i += 1u64
+    }
+}
+
+test "all_five_object_types_roundtrip" {
+    let types: [ObjectType; 5] = [.Model, .SolidSupport, .Support, .Surface, .Other]
+    let m: Model = Model.new()
+    let i: u64 = 0u64
+    while i < 5u64 {
+        m.objects.push(Object {
+            id: (i + 1u64).to_u32(),
+            object_type: types[i],
+            mesh: .Some(make_box_mesh(1.0, 1.0, 1.0)),
+        })
+        i += 1u64
+    }
+    m.build_items.push(BuildItem { object_id: 1u32 })
+    let bytes: Vec<u8> = write_3mf(m)?
+    let got: Model = read_and_validate_primary_model(bytes.view_of(), ThreeMfLimits.default())?
+    assert got.objects.len() == 5u64
+    i = 0u64
+    while i < 5u64 {
+        assert got.objects[i].object_type == types[i]
+        i += 1u64
+    }
+}
+
+test "xml_numeric_character_references_and_invalid_entities" {
+    assert unescape_xml_to_str("hello &amp; world &#x2603; &#33;", 0u64)? == "hello & world ☃ !"
+    let r1: Result<str, ThreeMfError> = try unescape_xml_to_str("bad &unknown;", 0u64)
+    assert r1 is .Err(.XmlMalformed { .. })
+    let r2: Result<str, ThreeMfError> = try unescape_xml_to_str("unterminated &amp", 0u64)
+    assert r2 is .Err(.XmlMalformed { .. })
+    let r3: Result<str, ThreeMfError> = try unescape_xml_to_str("nul &#0;", 0u64)
+    assert r3 is .Err(.XmlMalformed { .. })
+    let r4: Result<str, ThreeMfError> = try unescape_xml_to_str("surrogate &#xD800;", 0u64)
+    assert r4 is .Err(.XmlMalformed { .. })
+}
+
+test "zip_data_descriptor_flag_bit3_accepted" {
+    // Construct a minimal Stored ZIP entry using bit 3 (data descriptor) where local header CRC/sizes are 0
+    let xml: str = "<model><resources><object id=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/></vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh></object></resources><build><item objectid=\"1\"/></build></model>"
+    let xml_b: [u8] = xml
+    let crc: u32 = std.hash.crc32(xml_b)
+    let name: [u8] = "3D/3dmodel.model"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // Local header with flag = 0x0808 (UTF-8 + Data Descriptor) and 0 CRC/sizes
+    out.push_u32_le(0x0403_4b50u32)
+    out.push_u16_le(20u16)
+    out.push_u16_le(0x0808u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0x0021u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(name.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_bytes(name)
+    out.push_bytes(xml_b)
+    // Optional 16-byte Data Descriptor
+    out.push_u32_le(0x0807_4b50u32)
+    out.push_u32_le(crc)
+    out.push_u32_le(xml_b.len().to_u32())
+    out.push_u32_le(xml_b.len().to_u32())
+
+    let cd_off: u32 = out.len().to_u32()
+    out.push_u32_le(0x0201_4b50u32)
+    out.push_u16_le(20u16)
+    out.push_u16_le(20u16)
+    out.push_u16_le(0x0808u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0x0021u16)
+    out.push_u32_le(crc)
+    out.push_u32_le(xml_b.len().to_u32())
+    out.push_u32_le(xml_b.len().to_u32())
+    out.push_u16_le(name.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(name)
+    let cd_size: u32 = out.len().to_u32() - cd_off
+
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+
+    let models: Vec<Model> = read_models(out.view_of())?
+    assert models.len() == 1u64
+    let .Some(m) = models[0u64].objects[0u64].mesh else { assert false; return }
+    assert m.vertices.len() == 3u64
+    assert m.triangles.len() == 1u64
+}
