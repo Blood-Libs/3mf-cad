@@ -1,0 +1,28 @@
+# 3mf-cad (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep 3MF (3D Manufacturing Format v1.2.3) OPC/ZIP + streaming DOM-less XML mesh, materials, affine components, AABB/volume/area geometry & ThreeMfWriter codec
+
+- Version: v0.1.0
+- Package name: threemf_cad
+- Install: `blood pkg add github:Blood-Libs/3mf-cad@v0.1.0 --name threemf_cad`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/3mf-cad
+- Docs: https://blood-libs.github.io/3mf-cad/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.912 ms vs Rust 5.263 ms (5.77x Rust/Blood)
+- WASM32: Blood 1.409 ms (Rust N/A freestanding)
+- Native ELF: Blood 325.5 KiB vs Rust 714.3 KiB (-54%)
+- Peak RSS: Blood 3752 KiB vs Rust 2776 KiB (+35%)
+
+## Modules (7 source files, 6176 LOC, 33 pub fn)
+- `error.blood` (161 LOC, 0 pub fn, 21 pub types)
+- `geometry.blood` (558 LOC, 6 pub fn, 0 pub types)
+- `model.blood` (599 LOC, 0 pub fn, 21 pub types)
+- `reader.blood` (226 LOC, 10 pub fn, 0 pub types)
+- `writer.blood` (628 LOC, 5 pub fn, 2 pub types)
+- `xml_parser.blood` (2077 LOC, 6 pub fn, 0 pub types)
+- `zip_opc.blood` (788 LOC, 6 pub fn, 6 pub types)
